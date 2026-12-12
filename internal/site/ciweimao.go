@@ -1,12 +1,15 @@
 package site
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/png"
 	"io"
 	"mime"
 	"net/http"
@@ -266,7 +269,7 @@ func (s *CiweimaoSite) FetchChapter(ctx context.Context, bookID string, chapter 
 	if title := extractCiweimaoTitle(markup); title != "" {
 		chapter.Title = title
 	}
-	if strings.Contains(markup, "J_ImgRead") {
+	if strings.Contains(markup, "J_ImgRead") || strings.Contains(markup, "J_BookImage") {
 		return s.fetchCiweimaoImageChapter(ctx, chapter, chapterURL)
 	}
 	s.textChapterMu.Lock()
@@ -453,6 +456,15 @@ func (s *CiweimaoSite) fetchCiweimaoDetail(ctx context.Context, chapterID, acces
 }
 
 func (s *CiweimaoSite) fetchCiweimaoImageChapter(ctx context.Context, chapter model.Chapter, chapterURL string) (model.Chapter, error) {
+	// The wap reader exposes the full VIP chapter image after opening a reader
+	// session; the desktop image API can return only a short preview. Prefer
+	// the wap flow and keep the old one as a fallback for chapters that still
+	// require a desktop image code.
+	if data, mediaType, err := s.fetchCiweimaoWapVIPImage(ctx, chapter.ID); err == nil && len(data) > 0 {
+		chapter.Content = ciweimaoImageMarkdown(chapter.Title, mediaType, data)
+		chapter.Downloaded = true
+		return chapter, nil
+	}
 	session, err := s.fetchCiweimaoImageSession(ctx, chapter.ID, chapterURL)
 	if err != nil {
 		return chapter, err
@@ -468,13 +480,120 @@ func (s *CiweimaoSite) fetchCiweimaoImageChapter(ctx context.Context, chapter mo
 	if len(data) == 0 {
 		return chapter, fmt.Errorf("ciweimao image chapter payload is empty")
 	}
-	alt := ciweimaoMarkdownAlt(chapter.Title)
+	chapter.Content = ciweimaoImageMarkdown(chapter.Title, mediaType, data)
+	chapter.Downloaded = true
+	return chapter, nil
+}
+
+func ciweimaoImageMarkdown(title, mediaType string, data []byte) string {
+	alt := ciweimaoMarkdownAlt(title)
 	if alt == "" {
 		alt = "\u56fe\u7247"
 	}
-	chapter.Content = fmt.Sprintf("![%s](data:%s;base64,%s)", alt, mediaType, base64.StdEncoding.EncodeToString(data))
-	chapter.Downloaded = true
-	return chapter, nil
+	return fmt.Sprintf("![%s](data:%s;base64,%s)", alt, mediaType, base64.StdEncoding.EncodeToString(data))
+}
+
+// fetchCiweimaoWapVIPImage follows the mobile reader flow: open an image
+// session on wap.ciweimao.com, then load the full chapter image. The mobile
+// endpoint renders the whole chapter once the session is active, while the
+// desktop image-code path can truncate to a preview.
+func (s *CiweimaoSite) fetchCiweimaoWapVIPImage(ctx context.Context, chapterID string) ([]byte, string, error) {
+	chapterID = strings.TrimSpace(chapterID)
+	if chapterID == "" {
+		return nil, "", fmt.Errorf("ciweimao chapter id is empty")
+	}
+	referer := ciweimaoWapURL("/chapter/" + chapterID)
+	sessionReq, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		ciweimaoWapBaseURL+"/chapter/ajax_get_image_session_code",
+		nil,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	sessionReq.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+	sessionReq.Header.Set("X-Requested-With", "XMLHttpRequest")
+	sessionReq.Header.Set("Origin", ciweimaoWapBaseURL)
+	sessionReq.Header.Set("Referer", referer)
+	sessionReq.Header.Set("User-Agent", defaultBrowserUserAgent)
+	sessionResp, err := s.client.Do(sessionReq)
+	if err != nil {
+		return nil, "", err
+	}
+	defer sessionResp.Body.Close()
+	if sessionResp.StatusCode < 200 || sessionResp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("ciweimao wap image session http %d", sessionResp.StatusCode)
+	}
+	var session ciweimaoImageSessionResp
+	if err := json.NewDecoder(sessionResp.Body).Decode(&session); err != nil {
+		return nil, "", err
+	}
+	if session.Code != 0 && session.Code != 100000 {
+		if session.ErrorMessage != "" {
+			return nil, "", fmt.Errorf("ciweimao wap image session failed: %s", session.ErrorMessage)
+		}
+		return nil, "", fmt.Errorf("ciweimao wap image session failed with code %d", session.Code)
+	}
+
+	values := url.Values{}
+	values.Set("chapter_id", chapterID)
+	values.Set("area_width", "750")
+	values.Set("font_size", "28")
+	values.Set("bg_color_name", "white")
+	values.Set("text_color_name", "white")
+	imageURL := ciweimaoWapBaseURL + "/chapter/book_chapter_image?" + values.Encode()
+	imageReq, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	imageReq.Header.Set("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+	imageReq.Header.Set("X-Requested-With", "XMLHttpRequest")
+	imageReq.Header.Set("Origin", ciweimaoWapBaseURL)
+	imageReq.Header.Set("Referer", referer)
+	imageReq.Header.Set("User-Agent", defaultBrowserUserAgent)
+	resp, err := s.client.Do(imageReq)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("ciweimao wap image http %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(data) == 0 {
+		return nil, "", fmt.Errorf("ciweimao wap image payload is empty")
+	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if mediaType == "" || !strings.HasPrefix(mediaType, "image/") {
+		if sniffed := strings.ToLower(strings.TrimSpace(http.DetectContentType(data))); strings.HasPrefix(sniffed, "image/") {
+			mediaType = sniffed
+		}
+	}
+	if !strings.HasPrefix(mediaType, "image/") {
+		return nil, "", fmt.Errorf("ciweimao wap image payload is not an image: %s", mediaType)
+	}
+	if err := validateCiweimaoChapterImage(data); err != nil {
+		return nil, "", err
+	}
+	return data, mediaType, nil
+}
+
+// validateCiweimaoChapterImage rejects the short "preview" strip the image
+// endpoint can return when a chapter is not fully unlocked.
+func validateCiweimaoChapterImage(data []byte) error {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("ciweimao image payload is not decodable: %w", err)
+	}
+	if cfg.Height < 1000 {
+		return fmt.Errorf("ciweimao only returned a preview image (%dx%d); refresh the site cookie after unlocking/verifying this chapter", cfg.Width, cfg.Height)
+	}
+	return nil
 }
 
 func (s *CiweimaoSite) fetchCiweimaoImageSession(ctx context.Context, chapterID, referer string) (*ciweimaoImageSessionResp, error) {
@@ -548,6 +667,9 @@ func (s *CiweimaoSite) fetchCiweimaoVIPImage(ctx context.Context, chapterID, ref
 	}
 	if !strings.HasPrefix(mediaType, "image/") {
 		return nil, "", fmt.Errorf("ciweimao image payload is not an image: %s", mediaType)
+	}
+	if err := validateCiweimaoChapterImage(data); err != nil {
+		return nil, "", err
 	}
 	return data, mediaType, nil
 }

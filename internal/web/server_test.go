@@ -375,8 +375,9 @@ func TestSettingsScriptLimitsSiteConfigChoices(t *testing.T) {
 	}
 	script := string(data)
 	for _, needle := range []string{
-		`const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader"];`,
+		`const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader", "ciweimao"];`,
 		`.filter((item) => configurableSiteKeys.includes(item.key))`,
+		`siteKey === "ciweimao"`,
 	} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected app.js to contain %s", needle)
@@ -1025,7 +1026,7 @@ func TestReaderRendersImageChapterLines(t *testing.T) {
 		t.Fatalf("read app.js: %v", err)
 	}
 	script := string(scriptData)
-	for _, needle := range []string{`function readerImageFromLine`, `function createReaderImage`, `markdown = value.match`, `reader-image-figure`} {
+	for _, needle := range []string{`function readerImageFromLine`, `function createReaderImage`, `markdown = value.match`, `reader-image-figure`, `function isImageOnlyChapter`, `function setReaderImageMode`} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected reader image rendering script %s", needle)
 		}
@@ -1036,7 +1037,7 @@ func TestReaderRendersImageChapterLines(t *testing.T) {
 		t.Fatalf("read style.css: %v", err)
 	}
 	style := string(styleData)
-	for _, needle := range []string{`.reader-image-figure`, `.reader-image`, `max-width: 100%`} {
+	for _, needle := range []string{`.reader-image-figure`, `.reader-image`, `max-width: 100%`, `.reader-content.is-image-mode`, `max-height: none`} {
 		if !strings.Contains(style, needle) {
 			t.Fatalf("expected reader image style %s", needle)
 		}
@@ -1426,6 +1427,15 @@ func TestNormalizeChapterForWebCleansObfuscatedAds(t *testing.T) {
 	want := "第一段正文。\n凌晨两点，程晓羽还在做与音乐相关的工作。\n1.哥哥，我喜欢你啊。\n平心而论，我妈杨菲菲是个很漂亮的女人。\n她推开窗，看见我妈已经坐在石阶上了，手里拿着一杯水。\n我爸这几天也一直在。\n第二段正文。"
 	if got.Content != want {
 		t.Fatalf("unexpected cleaned content:\n got: %q\nwant: %q", got.Content, want)
+	}
+}
+
+func TestNormalizeChapterForWebPreservesImageDataURI(t *testing.T) {
+	payload := strings.Repeat("aHR0cHM6Ly9leGFtcGxlLmNvbS8=", 600)
+	content := "![cover](data:image/png;base64," + payload + ")"
+	chapter := normalizeChapterForWeb(model.Chapter{Content: content}, "original")
+	if chapter.Content != content {
+		t.Fatalf("image data URI changed: got %d bytes, want %d", len(chapter.Content), len(content))
 	}
 }
 

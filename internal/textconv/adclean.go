@@ -63,6 +63,13 @@ func CleanAdContent(content string) string {
 			cleaned = append(cleaned, line)
 			continue
 		}
+		// Image markdown can contain very long base64 payloads. Ad patterns
+		// such as "http" or ".com" may occur inside the encoded bytes, so never
+		// run the ad cleaner on image lines or they get truncated mid-data-URI.
+		if contentImageLineRe.MatchString(strings.TrimSpace(line)) {
+			cleaned = append(cleaned, line)
+			continue
+		}
 		value := CleanAdLine(line)
 		if value == "" {
 			changed = true

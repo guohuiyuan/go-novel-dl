@@ -1,11 +1,14 @@
 package site
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -139,7 +142,7 @@ func TestCiweimaoFetchImageChapterEmbedsDataImage(t *testing.T) {
 	keyB64 := base64.StdEncoding.EncodeToString(key)
 	imageCode := "plain-image-code"
 	encryptedCode := encryptCiweimaoForTest(t, imageCode, []string{keyB64}, "a")
-	imageBytes := ciweimaoTinyPNGBytes(t)
+	imageBytes := ciweimaoChapterPNGBytes(t)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -153,7 +156,9 @@ func TestCiweimaoFetchImageChapterEmbedsDataImage(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"code":100000,"encryt_keys":["` + keyB64 + `"],"image_code":"` + encryptedCode + `","access_key":"a"}`))
 		case "/chapter/book_chapter_image":
-			if got := r.URL.Query().Get("image_code"); got != imageCode {
+			// The wap flow establishes access through the session request and
+			// does not need an image_code; the desktop fallback does.
+			if got := r.URL.Query().Get("image_code"); got != "" && got != imageCode {
 				t.Fatalf("unexpected image_code %q", got)
 			}
 			if !strings.Contains(r.Header.Get("Referer"), "/chapter/123") {
@@ -256,13 +261,17 @@ func pkcs7PadForTest(data []byte, size int) []byte {
 	return out
 }
 
-func ciweimaoTinyPNGBytes(t *testing.T) []byte {
+func ciweimaoChapterPNGBytes(t *testing.T) []byte {
 	t.Helper()
-	data, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
-	if err != nil {
-		t.Fatalf("decode tiny png: %v", err)
+	img := image.NewGray(image.Rect(0, 0, 750, 1200))
+	for idx := range img.Pix {
+		img.Pix[idx] = 255
 	}
-	return data
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode chapter png: %v", err)
+	}
+	return buf.Bytes()
 }
 
 func TestFillCiweimaoBookFromSearchFillsMissingDescription(t *testing.T) {

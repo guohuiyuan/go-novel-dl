@@ -3196,6 +3196,43 @@ html[data-app-theme="night"] .source-option-shell:nth-child(4n+4) .source-option
   background: rgba(255, 255, 255, 0.72);
   break-inside: avoid;
 }
+/* Image-only chapters use a vertical, full-width view so tall screenshots
+   keep their natural aspect ratio instead of being squeezed into one page. */
+.reader-page-viewport.is-image-mode {
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.reader-content.is-image-mode {
+  width: 100% !important;
+  height: auto !important;
+  min-height: 100%;
+  column-width: auto !important;
+  column-count: auto !important;
+  column-gap: 0 !important;
+  transform: none !important;
+  transition: none !important;
+  will-change: auto;
+  padding-bottom: max(24px, env(safe-area-inset-bottom, 0px));
+}
+.reader-content.is-image-mode .reader-chapter-divider {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--reader-bg, #f8f2e6);
+}
+.reader-content.is-image-mode .reader-image-figure { margin: 0; }
+.reader-content.is-image-mode .reader-image {
+  width: 100%;
+  max-width: 100%;
+  max-height: none;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 0;
+  background: transparent;
+}
+.reader-overlay.is-image-chapter .reader-page-meter { display: none; }
 .reader-loading { text-align: center; padding: 48px; color: var(--muted); font-size: 15px; }
 .reader-error {
   max-width: 560px;

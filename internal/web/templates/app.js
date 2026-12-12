@@ -1,7 +1,7 @@
 const root = window.__NOVEL_DL__.root;
 const defaultSources = window.__NOVEL_DL__.defaultSources || [];
 const allSources = window.__NOVEL_DL__.allSources || [];
-const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader"];
+const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader", "ciweimao"];
 const defaultPageSize = window.__NOVEL_DL__.pageSize || 50;
 const initialGeneralConfig = window.__NOVEL_DL__.generalConfig || {};
 const initialPageSize = normalizeSearchPageSize((initialGeneralConfig && initialGeneralConfig.web_page_size) || defaultPageSize, defaultPageSize);
@@ -3491,6 +3491,7 @@ const readerState = {
   pageIndex: 0,
   pageCount: 1,
   pageWidth: 0,
+  imageMode: false,
   pinLastPage: false,
   pageTurnToken: 0,
   touchStartX: null,
@@ -3897,6 +3898,7 @@ function openReader(chapters, index, options = {}) {
     ? Math.floor(Number(options.pageIndex))
     : 0;
   const token = ++readerState.token;
+  setReaderImageMode(false);
   readerOverlay.hidden = false;
   scheduleAppURLSync();
   setReaderControlsVisible(false);
@@ -3955,8 +3957,10 @@ async function renderReaderWindow(centerIndex, options = {}) {
   readerContent.append(divider, block);
   if (loadError) {
     block.innerHTML = `<div class="reader-error">加载失败：${loadError}</div>`;
+    setReaderImageMode(false);
   } else {
     renderChapterBlock(block, content);
+    setReaderImageMode(isImageOnlyChapter(content));
     if (ch.locked) {
       const notice = document.createElement("div");
       notice.className = "reader-locked-notice";
@@ -3982,6 +3986,17 @@ function layoutReaderPages(options = {}) {
   if (width < 40 || height < 40) return;
 
   readerState.pageWidth = width;
+  if (readerState.imageMode) {
+    readerState.pageCount = 1;
+    readerState.pageIndex = 0;
+    readerContent.style.width = "100%";
+    readerContent.style.height = "auto";
+    readerContent.style.columnWidth = "auto";
+    readerContent.style.columnGap = "0";
+    readerContent.style.transform = "translate3d(0, 0, 0)";
+    if (readerPageMeter) readerPageMeter.hidden = true;
+    return;
+  }
   readerContent.style.width = `${width}px`;
   readerContent.style.height = `${height}px`;
   readerContent.style.columnWidth = `${width}px`;
@@ -4004,6 +4019,12 @@ function scheduleReaderPageLayout(pageIndex = readerState.pageIndex) {
 }
 
 function setReaderPagePosition(index, options = {}) {
+  if (readerState.imageMode) {
+    readerState.pageIndex = 0;
+    if (readerPageMeter) readerPageMeter.hidden = true;
+    scheduleProgressReport(readerState.chapters[readerState.currentIndex], readerState.currentIndex);
+    return;
+  }
   const page = Math.min(Math.max(0, Math.floor(Number(index) || 0)), Math.max(0, readerState.pageCount - 1));
   const target = `translate3d(${-page * readerState.pageWidth}px, 0, 0)`;
   const token = ++readerState.pageTurnToken;
@@ -4040,6 +4061,10 @@ function setReaderPageOffset(offset) {
 
 function updateReaderPageMeter() {
   if (!readerPageMeter) return;
+  if (readerState.imageMode) {
+    readerPageMeter.hidden = true;
+    return;
+  }
   const atBookEnd = readerState.currentIndex === readerState.chapters.length - 1
     && readerState.pageIndex === readerState.pageCount - 1;
   readerPageMeter.textContent = `第 ${readerState.pageIndex + 1} / ${readerState.pageCount} 页${atBookEnd ? " · 全书完" : ""}`;
@@ -4058,6 +4083,22 @@ function turnReaderPage(direction) {
   if (readerOverlay.hidden || readerState.transitioning || readerState.touchDragging) return false;
   const step = Number(direction) < 0 ? -1 : 1;
   readerState.pinLastPage = false;
+  if (readerState.imageMode) {
+    const viewport = readerPageViewport;
+    if (!viewport) return false;
+    const atTop = viewport.scrollTop <= 8;
+    const atBottom = viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 8;
+    if (step < 0 && atTop && readerState.currentIndex > 0) {
+      void transitionReaderChapter(-1);
+      return true;
+    }
+    if (step > 0 && atBottom && readerState.currentIndex + 1 < readerState.chapters.length) {
+      void transitionReaderChapter(1);
+      return true;
+    }
+    viewport.scrollBy({ top: step * Math.max(120, viewport.clientHeight * 0.9), behavior: "smooth" });
+    return true;
+  }
   const targetPage = readerState.pageIndex + step;
   setReaderControlsVisible(false);
   if (targetPage >= 0 && targetPage < readerState.pageCount) {
@@ -4078,6 +4119,7 @@ function setReaderScrollLocked(locked) {
 
 function closeReader() {
   flushProgressReport();
+  setReaderImageMode(false);
   hideReaderCatalog();
   setReaderControlsVisible(false);
   resetReaderSwipe();
@@ -4432,6 +4474,43 @@ function readerImageFromLine(line) {
   return null;
 }
 
+function isImageOnlyChapter(content) {
+  const lines = String(content || "").split(/\n/).map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  for (const line of lines) {
+    if (!readerImageFromLine(line)) return false;
+  }
+  return true;
+}
+
+// Image-only chapters (e.g. ciweimao VIP screenshots) need a vertical,
+// full-width scroll view rather than fixed-height text columns.
+function setReaderImageMode(enabled) {
+  const active = Boolean(enabled);
+  if (readerState.imageMode === active) {
+    if (active && readerPageViewport) readerPageViewport.scrollTop = 0;
+    return;
+  }
+  readerState.imageMode = active;
+  if (readerOverlay) readerOverlay.classList.toggle("is-image-chapter", active);
+  if (readerPageViewport) readerPageViewport.classList.toggle("is-image-mode", active);
+  if (readerContent) readerContent.classList.toggle("is-image-mode", active);
+  if (active) {
+    readerState.pageCount = 1;
+    readerState.pageIndex = 0;
+    if (readerPageMeter) readerPageMeter.hidden = true;
+    if (readerPageViewport) readerPageViewport.scrollTop = 0;
+    return;
+  }
+  if (readerContent) {
+    readerContent.style.width = "";
+    readerContent.style.height = "";
+    readerContent.style.columnWidth = "";
+    readerContent.style.columnGap = "";
+    readerContent.style.transform = "translate3d(0, 0, 0)";
+  }
+}
+
 function createReaderImage(src, alt) {
   const figure = document.createElement("figure");
   figure.className = "reader-image-figure";
@@ -4759,6 +4838,10 @@ function handleReaderTouchMove(event) {
   const touch = event.touches[0];
   const deltaX = touch.clientX - readerState.touchStartX;
   const deltaY = touch.clientY - readerState.touchStartY;
+  if (readerState.imageMode) {
+    // The image view scrolls vertically with native touch handling.
+    return;
+  }
   if (!readerState.touchDragging) {
     if (Math.abs(deltaX) < 8 || Math.abs(deltaX) <= Math.abs(deltaY)) return;
     readerState.touchDragging = true;
@@ -4794,6 +4877,7 @@ function handleReaderWheel(event) {
   if (
     readerOverlay.hidden
     || readerState.transitioning
+    || readerState.imageMode
     || event.ctrlKey
     || (!Number.isFinite(event.deltaX) && !Number.isFinite(event.deltaY))
     || (event.deltaX === 0 && event.deltaY === 0)
@@ -5890,6 +5974,11 @@ function renderSiteConfigHelp(siteKey) {
   if (siteKey === "wenku8") {
     siteConfigHintNode.textContent = "轻小说文库（wenku8）搜索与下载需登录（站点有 Cloudflare 保护）。";
     siteCookieHelpNode.textContent = "可填写账号密码自动登录；也可从浏览器复制 Cookie（含 cf_clearance、PHPSESSID、jieqiUserInfo）直接使用。";
+    return;
+  }
+  if (siteKey === "ciweimao") {
+    siteConfigHintNode.textContent = "刺猬猫普通章节无需配置；VIP 图片章节需要有权访问该章的 Cookie。";
+    siteCookieHelpNode.textContent = "从浏览器复制 wap.ciweimao.com 的完整 Cookie，至少包含 ci_session、login_token、reader_id；Cookie 失效时站点只返回预览图。";
     return;
   }
   siteConfigHintNode.textContent = "";

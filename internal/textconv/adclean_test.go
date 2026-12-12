@@ -1,6 +1,9 @@
 package textconv
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCleanAdLineRemovesObfuscatedURLs(t *testing.T) {
 	tests := []struct {
@@ -150,5 +153,16 @@ func TestCleanAdContentPreservesNormalLines(t *testing.T) {
 
 	if got := CleanAdContent(input); got != want {
 		t.Fatalf("CleanAdContent() = %q, want %q", got, want)
+	}
+}
+
+func TestCleanAdContentPreservesImageDataURI(t *testing.T) {
+	payload := strings.Repeat("aHR0cHM6Ly9leGFtcGxlLmNvbS8=", 600)
+	line := "![cover](data:image/png;base64," + payload + ")"
+	if got := CleanAdContent(line); got != line {
+		t.Fatalf("image data URI was modified: got %d bytes, want %d", len(got), len(line))
+	}
+	if got := NormalizeParagraphs(line); got != line {
+		t.Fatalf("NormalizeParagraphs changed image line: got %d bytes, want %d", len(got), len(line))
 	}
 }

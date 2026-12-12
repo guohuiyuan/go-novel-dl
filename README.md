@@ -561,6 +561,8 @@ esjzone
 novalpie
 ```
 
+刺猬猫普通章节无需登录；VIP 图片章节需要给 `ciweimao` 配置有权访问该章的站点 Cookie（Web 设置中心或 `data/site_catalog.db`）。
+
 ESJ Zone 搜索和详情无需预先登录；只有遇到需要认证的章节时才可能需要 Cookie/账号。
 QQ 阅读的免费章节可直接下载；会员或已购章节需要把有权访问该书的 QQ Cookie 配置到 `qqreader` 渠道。
 QQ 阅读的发现页已接入官方男女频、出版分类排行榜以及多类真实书单，并会合并主推荐书与关联书、按页补齐结果。

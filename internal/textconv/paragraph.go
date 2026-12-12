@@ -77,6 +77,12 @@ func joinParagraphBlock(lines []string) []string {
 }
 
 func normalizeParagraphLine(line string) string {
+	trimmed := strings.TrimSpace(line)
+	// Keep image markdown byte-for-byte; base64 payloads must never be
+	// whitespace-collapsed or split as ordinary prose.
+	if contentImageLineRe.MatchString(trimmed) {
+		return trimmed
+	}
 	line = strings.ReplaceAll(line, "\u00a0", " ")
 	return strings.Join(strings.Fields(line), " ")
 }
