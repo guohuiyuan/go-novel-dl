@@ -3203,6 +3203,7 @@ html[data-app-theme="night"] .source-option-shell:nth-child(4n+4) .source-option
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
 }
 .reader-content.is-image-mode {
   width: 100% !important;

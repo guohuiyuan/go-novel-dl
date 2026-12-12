@@ -4062,12 +4062,24 @@ function setReaderPageOffset(offset) {
 function updateReaderPageMeter() {
   if (!readerPageMeter) return;
   if (readerState.imageMode) {
-    readerPageMeter.hidden = true;
+    updateReaderImagePageMeter();
     return;
   }
   const atBookEnd = readerState.currentIndex === readerState.chapters.length - 1
     && readerState.pageIndex === readerState.pageCount - 1;
   readerPageMeter.textContent = `第 ${readerState.pageIndex + 1} / ${readerState.pageCount} 页${atBookEnd ? " · 全书完" : ""}`;
+  readerPageMeter.hidden = false;
+}
+
+function updateReaderImagePageMeter() {
+  if (!readerState.imageMode || !readerPageMeter || !readerPageViewport || !readerContent) return;
+  const image = readerContent.querySelector(".reader-image");
+  if (!image || !image.naturalHeight) return;
+  const renderedHeight = image.getBoundingClientRect().height;
+  const pageHeight = Math.max(1, readerPageViewport.clientHeight - 12);
+  const total = Math.max(1, Math.ceil(renderedHeight / pageHeight));
+  const current = Math.min(total, Math.max(1, Math.floor(readerPageViewport.scrollTop / pageHeight) + 1));
+  readerPageMeter.textContent = `图片 第 ${current} / ${total} 页`;
   readerPageMeter.hidden = false;
 }
 
@@ -4096,7 +4108,8 @@ function turnReaderPage(direction) {
       void transitionReaderChapter(1);
       return true;
     }
-    viewport.scrollBy({ top: step * Math.max(120, viewport.clientHeight * 0.9), behavior: "smooth" });
+    const pageHeight = Math.max(120, viewport.clientHeight - 12);
+    viewport.scrollBy({ top: step * pageHeight, behavior: "smooth" });
     return true;
   }
   const targetPage = readerState.pageIndex + step;
@@ -4519,7 +4532,10 @@ function createReaderImage(src, alt) {
   img.src = src;
   img.alt = alt || "\u7ae0\u8282\u56fe\u7247";
   img.loading = "lazy";
-  img.addEventListener("load", () => scheduleReaderPageLayout(), { once: true });
+  img.addEventListener("load", () => {
+    scheduleReaderPageLayout();
+    updateReaderImagePageMeter();
+  }, { once: true });
   figure.appendChild(img);
   return figure;
 }
@@ -4839,7 +4855,16 @@ function handleReaderTouchMove(event) {
   const deltaX = touch.clientX - readerState.touchStartX;
   const deltaY = touch.clientY - readerState.touchStartY;
   if (readerState.imageMode) {
-    // The image view scrolls vertically with native touch handling.
+    // Keep native vertical scrolling, but remember a clearly horizontal swipe
+    // so touchend can turn to the next/previous screen of the tall image.
+    if (!readerState.touchDragging
+      && Math.abs(deltaX) >= 18
+      && Math.abs(deltaX) > Math.abs(deltaY) * 1.2) {
+      readerState.touchDragging = true;
+      readerState.touchLastX = touch.clientX;
+    } else if (readerState.touchDragging) {
+      readerState.touchLastX = touch.clientX;
+    }
     return;
   }
   if (!readerState.touchDragging) {
@@ -4929,6 +4954,11 @@ readerBody.addEventListener("touchmove", handleReaderTouchMove, { passive: false
 readerBody.addEventListener("touchend", handleReaderTouchEnd);
 readerBody.addEventListener("touchcancel", handleReaderTouchCancel);
 readerBody.addEventListener("wheel", handleReaderWheel, { passive: false });
+if (readerPageViewport) {
+  readerPageViewport.addEventListener("scroll", () => {
+    if (readerState.imageMode) updateReaderImagePageMeter();
+  }, { passive: true });
+}
 window.addEventListener("keydown", handleReaderKeydown);
 window.addEventListener("resize", () => scheduleReaderPageLayout());
 if (document.fonts && document.fonts.ready) {

@@ -1026,7 +1026,7 @@ func TestReaderRendersImageChapterLines(t *testing.T) {
 		t.Fatalf("read app.js: %v", err)
 	}
 	script := string(scriptData)
-	for _, needle := range []string{`function readerImageFromLine`, `function createReaderImage`, `markdown = value.match`, `reader-image-figure`, `function isImageOnlyChapter`, `function setReaderImageMode`} {
+	for _, needle := range []string{`function readerImageFromLine`, `function createReaderImage`, `markdown = value.match`, `reader-image-figure`, `function isImageOnlyChapter`, `function setReaderImageMode`, `function updateReaderImagePageMeter`} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected reader image rendering script %s", needle)
 		}
@@ -1037,7 +1037,7 @@ func TestReaderRendersImageChapterLines(t *testing.T) {
 		t.Fatalf("read style.css: %v", err)
 	}
 	style := string(styleData)
-	for _, needle := range []string{`.reader-image-figure`, `.reader-image`, `max-width: 100%`, `.reader-content.is-image-mode`, `max-height: none`} {
+	for _, needle := range []string{`.reader-image-figure`, `.reader-image`, `max-width: 100%`, `.reader-content.is-image-mode`, `max-height: none`, `touch-action: pan-y`} {
 		if !strings.Contains(style, needle) {
 			t.Fatalf("expected reader image style %s", needle)
 		}
