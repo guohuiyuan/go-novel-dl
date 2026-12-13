@@ -3,6 +3,7 @@
 package main
 
 import (
+	"image/color"
 	"net/url"
 	"strings"
 	"testing"
@@ -54,6 +55,8 @@ func TestBridgeScriptUsesExpectedCallback(t *testing.T) {
 		"state:loaded",
 		"/api/download-file",
 		"__novelDlNavigateBack",
+		"__novelDlSetSystemBars",
+		"bars:",
 	} {
 		if !strings.Contains(bridgeScript, fragment) {
 			t.Fatalf("bridgeScript is missing %q", fragment)
@@ -66,6 +69,19 @@ func TestBridgeScriptUsesExpectedCallback(t *testing.T) {
 		if !strings.Contains(historyBackScript, fragment) {
 			t.Fatalf("historyBackScript is missing %q", fragment)
 		}
+	}
+}
+
+func TestParseThemeColor(t *testing.T) {
+	got := parseThemeColor("#0e141d", color.NRGBA{})
+	if got.R != 0x0e || got.G != 0x14 || got.B != 0x1d || got.A != 255 {
+		t.Fatalf("unexpected color: %+v", got)
+	}
+	if short := parseThemeColor("#fff", color.NRGBA{}); short.R != 255 || short.G != 255 || short.B != 255 {
+		t.Fatalf("unexpected short color: %+v", short)
+	}
+	if fallback := parseThemeColor("not-a-color", color.NRGBA{R: 1, A: 255}); fallback.R != 1 {
+		t.Fatalf("expected fallback, got %+v", fallback)
 	}
 }
 

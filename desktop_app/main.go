@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,6 +79,21 @@ const bridgeScript = `(function () {
   function notifyURL() {
     notify("url:" + String(window.location.href));
   }
+
+  function syncSystemBars(status, navigation) {
+    status = status || navigation || "#f8f2e6";
+    navigation = navigation || status;
+    notify("bars:" + String(status) + "|" + String(navigation));
+  }
+  window.__novelDlSetSystemBars = syncSystemBars;
+  function syncSystemBarsFromCSS() {
+    var color = "";
+    try {
+      color = getComputedStyle(document.documentElement).getPropertyValue("--app-bar-color").trim();
+    } catch (_) {}
+    if (color) syncSystemBars(color, color);
+  }
+  window.setTimeout(syncSystemBarsFromCSS, 0);
 
   document.addEventListener("keydown", function (event) {
     if (event.defaultPrevented || event.isComposing) {
@@ -154,8 +170,8 @@ func main() {
 		window := new(app.Window)
 		window.Option(
 			app.Title("NovelDL"),
-			app.StatusColor(color.NRGBA{R: 247, G: 248, B: 251, A: 255}),
-			app.NavigationColor(color.NRGBA{R: 247, G: 248, B: 251, A: 255}),
+			app.StatusColor(color.NRGBA{R: 250, G: 244, B: 232, A: 255}),
+			app.NavigationColor(color.NRGBA{R: 250, G: 244, B: 232, A: 255}),
 		)
 		if err := newDesktopApp(window, initialNav).run(); err != nil {
 			log.Printf("NovelDL window stopped: %v", err)
@@ -414,6 +430,8 @@ func (a *desktopApp) handleWebViewMessage(raw string) {
 		if value := strings.TrimSpace(strings.TrimPrefix(raw, "url:")); value != "" {
 			a.currentWebURL = value
 		}
+	case strings.HasPrefix(raw, "bars:"):
+		a.applySystemBarColors(strings.TrimPrefix(raw, "bars:"))
 	case strings.HasPrefix(raw, "download:"):
 		rawURL := strings.TrimSpace(strings.TrimPrefix(raw, "download:"))
 		target, err := parseDownloadURL(rawURL)
@@ -425,6 +443,45 @@ func (a *desktopApp) handleWebViewMessage(raw string) {
 		a.window.Invalidate()
 	default:
 		log.Printf("ignored unknown WebView message")
+	}
+}
+
+func (a *desktopApp) applySystemBarColors(raw string) {
+	parts := strings.SplitN(strings.TrimSpace(raw), "|", 2)
+	status := parseThemeColor(parts[0], color.NRGBA{R: 247, G: 248, B: 251, A: 255})
+	navigation := status
+	if len(parts) > 1 {
+		navigation = parseThemeColor(parts[1], status)
+	}
+	if a.window == nil {
+		return
+	}
+	go a.window.Option(
+		app.StatusColor(status),
+		app.NavigationColor(navigation),
+	)
+}
+
+func parseThemeColor(value string, fallback color.NRGBA) color.NRGBA {
+	value = strings.TrimSpace(value)
+	value = strings.TrimPrefix(value, "#")
+	if len(value) == 3 {
+		value = strings.Repeat(string(value[0]), 2) +
+			strings.Repeat(string(value[1]), 2) +
+			strings.Repeat(string(value[2]), 2)
+	}
+	if len(value) != 6 {
+		return fallback
+	}
+	parsed, err := strconv.ParseUint(value, 16, 32)
+	if err != nil {
+		return fallback
+	}
+	return color.NRGBA{
+		R: uint8(parsed >> 16),
+		G: uint8(parsed >> 8),
+		B: uint8(parsed),
+		A: 255,
 	}
 }
 

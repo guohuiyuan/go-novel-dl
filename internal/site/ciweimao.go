@@ -291,6 +291,7 @@ func (s *CiweimaoSite) FetchChapter(ctx context.Context, bookID string, chapter 
 }
 
 func (s *CiweimaoSite) fetchCiweimaoTextChapter(ctx context.Context, chapter model.Chapter) (model.Chapter, error) {
+	chapterURL := ciweimaoURL("/chapter/" + chapter.ID)
 	session, err := s.fetchCiweimaoSession(ctx, chapter.ID)
 	if err != nil {
 		return chapter, err
@@ -310,6 +311,7 @@ func (s *CiweimaoSite) fetchCiweimaoTextChapter(ctx context.Context, chapter mod
 	for _, span := range findAll(doc, func(n *html.Node) bool { return n.Type == html.ElementNode && n.Data == "span" }) {
 		removeNode(span)
 	}
+	expandCiweimaoContentImages(ctx, s, doc, chapterURL)
 	paragraphs := cleanContentParagraphs(findAll(doc, func(n *html.Node) bool { return n.Type == html.ElementNode && n.Data == "p" }), nil)
 	if len(paragraphs) == 0 {
 		return chapter, fmt.Errorf("ciweimao chapter content not found")
@@ -758,6 +760,69 @@ func parseCiweimaoSearchResults(markup string) ([]model.SearchResult, bool, erro
 	return results, hasNext, nil
 }
 
+const ciweimaoInlineImageMaxBytes = 12 << 20
+
+func expandCiweimaoContentImages(ctx context.Context, s *CiweimaoSite, doc *html.Node, chapterURL string) {
+	for _, image := range findAll(doc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && n.Data == "img"
+	}) {
+		if image.Parent == nil {
+			continue
+		}
+		src := firstNonEmptyAttr(image, "data-original", "data-src", "data-lazy-src", "src")
+		if src == "" {
+			continue
+		}
+		src = absolutizeURL(ciweimaoBaseURL, src)
+		alt := firstNonEmptyAttr(image, "alt", "title")
+		replacement := "[图片] " + src
+		if s != nil && s.cfg.General.Output.IncludePicture && !strings.HasPrefix(src, "data:") && isCiweimaoImageHost(src) {
+			if markdown := s.fetchCiweimaoInlineImageMarkdown(ctx, src, chapterURL, alt); markdown != "" {
+				replacement = markdown
+			}
+		}
+		placeholder := &html.Node{
+			Type: html.TextNode,
+			Data: "\n" + replacement + "\n",
+		}
+		image.Parent.InsertBefore(placeholder, image)
+		removeNode(image)
+	}
+}
+
+func (s *CiweimaoSite) fetchCiweimaoInlineImageMarkdown(ctx context.Context, src, referer, alt string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+	req.Header.Set("Referer", referer)
+	req.Header.Set("User-Agent", defaultBrowserUserAgent)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, ciweimaoInlineImageMaxBytes+1))
+	if err != nil || len(data) == 0 || len(data) > ciweimaoInlineImageMaxBytes {
+		return ""
+	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if !strings.HasPrefix(mediaType, "image/") {
+		if sniffed := strings.ToLower(strings.TrimSpace(http.DetectContentType(data))); strings.HasPrefix(sniffed, "image/") {
+			mediaType = sniffed
+		}
+	}
+	if !strings.HasPrefix(mediaType, "image/") {
+		return ""
+	}
+	return ciweimaoImageMarkdown(alt, mediaType, data)
+}
+
 func decryptCiweimao(content string, keys []string, accessKey string) (string, error) {
 	if len(keys) == 0 || accessKey == "" {
 		return "", fmt.Errorf("ciweimao decrypt input missing")
@@ -932,6 +997,18 @@ func ciweimaoMarkdownAlt(value string) string {
 	value = strings.TrimSpace(value)
 	value = strings.NewReplacer("[", "", "]", "", "\r", " ", "\n", " ").Replace(value)
 	return strings.TrimSpace(value)
+}
+
+func isCiweimaoImageHost(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if isCiweimaoHost(host) {
+		return true
+	}
+	return host == "hbooker.com" || strings.HasSuffix(host, ".hbooker.com")
 }
 
 func isCiweimaoHost(host string) bool {

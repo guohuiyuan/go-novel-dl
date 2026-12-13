@@ -1027,7 +1027,7 @@ func TestReaderRendersImageChapterLines(t *testing.T) {
 		t.Fatalf("read app.js: %v", err)
 	}
 	script := string(scriptData)
-	for _, needle := range []string{`function readerImageFromLine`, `function createReaderImage`, `markdown = value.match`, `reader-image-figure`, `function isImageOnlyChapter`, `function setReaderImageMode`, `function updateReaderImagePageMeter`} {
+	for _, needle := range []string{`function readerImageFromLine`, `function createReaderImage`, `function resolveReaderImageSrc`, `markdown = value.match`, `reader-image-figure`, `function isImageOnlyChapter`, `function setReaderImageMode`, `function updateReaderImagePageMeter`, `referrerPolicy = "no-referrer"`} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected reader image rendering script %s", needle)
 		}
@@ -1038,7 +1038,7 @@ func TestReaderRendersImageChapterLines(t *testing.T) {
 		t.Fatalf("read style.css: %v", err)
 	}
 	style := string(styleData)
-	for _, needle := range []string{`.reader-image-figure`, `.reader-image`, `max-width: 100%`, `.reader-content.is-image-mode`, `max-height: none`, `touch-action: pan-y`} {
+	for _, needle := range []string{`.reader-image-figure`, `.reader-image`, `.reader-image-fallback`, `max-width: 100%`, `.reader-content.is-image-mode`, `max-height: none`, `touch-action: pan-y`} {
 		if !strings.Contains(style, needle) {
 			t.Fatalf("expected reader image style %s", needle)
 		}
@@ -1449,6 +1449,7 @@ func TestGlobalThemeAndExactPageResumeAssets(t *testing.T) {
 	for _, needle := range []string{
 		`document.documentElement.dataset.appTheme`,
 		`id="appearanceThemeOptions"`,
+		`id="appThemeColorMeta"`,
 		`主页面与阅读器共用同一个主题`,
 	} {
 		if !strings.Contains(markup, needle) {
@@ -1464,6 +1465,8 @@ func TestGlobalThemeAndExactPageResumeAssets(t *testing.T) {
 	for _, needle := range []string{
 		`const appThemes = [`,
 		`document.documentElement.dataset.appTheme = theme.key`,
+		`function syncAppSystemBars`,
+		`__novelDlSetSystemBars`,
 		`page: Math.max(1, readerState.pageIndex + 1)`,
 		`const savedPageIndex = Math.max(0, (Number(item.last_read_page) || 1) - 1)`,
 		`readerOptions.pageIndex = savedPageIndex`,

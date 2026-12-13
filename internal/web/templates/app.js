@@ -3959,7 +3959,7 @@ async function renderReaderWindow(centerIndex, options = {}) {
     block.innerHTML = `<div class="reader-error">加载失败：${loadError}</div>`;
     setReaderImageMode(false);
   } else {
-    renderChapterBlock(block, content);
+    renderChapterBlock(block, content, ch);
     setReaderImageMode(isImageOnlyChapter(content));
     if (ch.locked) {
       const notice = document.createElement("div");
@@ -4483,24 +4483,37 @@ function waitForReaderAnimation(ms) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function renderChapterBlock(block, text) {
+function renderChapterBlock(block, text, chapter) {
   block.innerHTML = "";
   if (!text.trim()) { block.innerHTML = '<div class="reader-error">章节内容为空</div>'; return; }
+  const chapterURL = String((chapter && (chapter.url || chapter.URL || chapter.source_url)) || "").trim();
   text.split(/\n/).forEach(line => {
     if (!line.trim()) return;
     const image = readerImageFromLine(line);
     if (image && image.src) {
-      block.appendChild(createReaderImage(image.src, image.alt));
+      block.appendChild(createReaderImage(resolveReaderImageSrc(image.src, chapterURL), image.alt));
       return;
     }
     const p = document.createElement("p"); p.textContent = line; block.appendChild(p);
   });
 }
 
+function resolveReaderImageSrc(src, chapterURL) {
+  const value = String(src || "").trim();
+  if (!value) return "";
+  if (/^(?:data:|blob:|https?:|\/\/)/i.test(value)) return value;
+  if (!chapterURL) return value;
+  try {
+    return new URL(value, chapterURL).href;
+  } catch (_) {
+    return value;
+  }
+}
+
 function readerImageFromLine(line) {
   const value = (line || "").trim();
   if (!value) return null;
-  const markdown = value.match(/^!\[([^\]]*)\]\((.+)\)$/);
+  const markdown = value.match(/^!\[([^\]]*)\]\(\s*(\S+?)(?:\s+["'][^"']*["'])?\s*\)$/);
   if (markdown) return { alt: markdown[1] || "", src: markdown[2].trim() };
   const placeholder = value.match(/^\[(?:\u56fe\u7247|\u5716\u7247|\u63d2\u56fe|\u63d2\u5716|\?\?)\]\s+(\S+)\s*$/);
   if (placeholder) return { alt: "", src: placeholder[1].trim() };
@@ -4554,9 +4567,26 @@ function createReaderImage(src, alt) {
   img.src = src;
   img.alt = alt || "\u7ae0\u8282\u56fe\u7247";
   img.loading = "lazy";
+  img.referrerPolicy = "no-referrer";
   img.addEventListener("load", () => {
     scheduleReaderPageLayout();
     updateReaderImagePageMeter();
+  }, { once: true });
+  img.addEventListener("error", () => {
+    figure.classList.add("has-image-error");
+    if (figure.querySelector(".reader-image-fallback")) return;
+    const caption = document.createElement("figcaption");
+    caption.className = "reader-image-fallback";
+    caption.textContent = `${img.alt || "章节图片"} · 图片加载失败`;
+    if (!/^data:/i.test(src)) {
+      const link = document.createElement("a");
+      link.href = src;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = "打开原图";
+      caption.append(" ", link);
+    }
+    figure.appendChild(caption);
   }, { once: true });
   figure.appendChild(img);
   return figure;
@@ -5091,12 +5121,12 @@ window.addEventListener("pageshow", (event) => {
 
 // The same palette is applied to the entire application and the reader.
 const appThemes = [
-  { key: "paper", label: "米纸", description: "温暖柔和", bg: "#f8f2e6", text: "#4b3f35" },
-  { key: "white", label: "白色", description: "清爽明亮", bg: "#ffffff", text: "#243044" },
-  { key: "mint", label: "浅青", description: "低饱和绿", bg: "#eefaf5", text: "#243b3f" },
-  { key: "blue", label: "浅蓝", description: "安静冷色", bg: "#eef6ff", text: "#27364a" },
-  { key: "rose", label: "浅粉", description: "柔和暖色", bg: "#fff1f2", text: "#4a2d35" },
-  { key: "night", label: "夜间", description: "深色低亮度", bg: "#000000", text: "#d9e2ec", night: true },
+  { key: "paper", label: "米纸", description: "温暖柔和", bg: "#f8f2e6", bar: "#faf4e8", text: "#4b3f35" },
+  { key: "white", label: "白色", description: "清爽明亮", bg: "#ffffff", bar: "#f4f6fa", text: "#243044" },
+  { key: "mint", label: "浅青", description: "低饱和绿", bg: "#eefaf5", bar: "#eefaf5", text: "#243b3f" },
+  { key: "blue", label: "浅蓝", description: "安静冷色", bg: "#eef6ff", bar: "#eef6ff", text: "#27364a" },
+  { key: "rose", label: "浅粉", description: "柔和暖色", bg: "#fff1f2", bar: "#fff1f2", text: "#4a2d35" },
+  { key: "night", label: "夜间", description: "深色低亮度", bg: "#000000", bar: "#000000", text: "#d9e2ec", night: true },
 ];
 
 function initReaderSettings() {
@@ -5220,11 +5250,21 @@ function saveReaderSettings(settings) {
   localStorage.setItem("reader-settings", JSON.stringify(settings));
 }
 
+function syncAppSystemBars(theme) {
+  const color = (theme && (theme.bar || theme.bg)) || "#faf4e8";
+  const meta = document.getElementById("appThemeColorMeta");
+  if (meta) meta.setAttribute("content", color);
+  if (typeof window.__novelDlSetSystemBars === "function") {
+    window.__novelDlSetSystemBars(color, color);
+  }
+}
+
 const LAST_LIGHT_THEME_KEY = "novel-dl:last-light-theme";
 
 function applyReaderSettings(settings) {
   const theme = appThemes.find((item) => item.key === settings.theme) || appThemes[0];
   document.documentElement.dataset.appTheme = theme.key;
+  syncAppSystemBars(theme);
   if (!theme.night) {
     try {
       localStorage.setItem(LAST_LIGHT_THEME_KEY, theme.key);

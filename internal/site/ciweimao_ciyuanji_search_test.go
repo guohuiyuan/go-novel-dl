@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/net/html"
+
 	"github.com/guohuiyuan/go-novel-dl/internal/config"
 	"github.com/guohuiyuan/go-novel-dl/internal/model"
 )
@@ -342,5 +344,37 @@ func TestCiyuanjiMobileAPIValuesEncryptPayload(t *testing.T) {
 	}
 	if payload["keyword"] != "重生" || int(int64Value(payload["pageNo"])) != 1 || int(int64Value(payload["pageSize"])) != 10 {
 		t.Fatalf("unexpected encrypted mobile payload: %+v", payload)
+	}
+}
+
+func TestExpandCiweimaoContentImages(t *testing.T) {
+	doc, err := parseHTML(`<p>前文<img data-src="/img/a.png">后文</p><p><img src="//cdn.example/b.jpg"></p>`)
+	if err != nil {
+		t.Fatalf("parse html: %v", err)
+	}
+	expandCiweimaoContentImages(context.Background(), nil, doc, "https://www.ciweimao.com/chapter/1")
+	paragraphs := cleanContentParagraphs(findAll(doc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && n.Data == "p"
+	}), nil)
+	content := strings.Join(paragraphs, "\n")
+	for _, want := range []string{"[图片] https://www.ciweimao.com/img/a.png", "[图片] https://cdn.example/b.jpg"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("expected %q in %q", want, content)
+		}
+	}
+}
+
+func TestCiweimaoInlineImageMarkdownEmbedsDataImage(t *testing.T) {
+	imageBytes := ciweimaoChapterPNGBytes(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(imageBytes)
+	}))
+	defer server.Close()
+	cfg := config.DefaultConfig().ResolveSiteConfig("ciweimao")
+	site := &CiweimaoSite{cfg: cfg, client: server.Client()}
+	markdown := site.fetchCiweimaoInlineImageMarkdown(context.Background(), server.URL, "https://www.ciweimao.com/chapter/1", "插图")
+	if !strings.HasPrefix(markdown, "![插图](data:image/png;base64,") {
+		t.Fatalf("unexpected inline image markdown prefix: %q", markdown[:min(80, len(markdown))])
 	}
 }

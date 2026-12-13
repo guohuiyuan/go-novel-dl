@@ -34,6 +34,7 @@
   --font-sans: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-serif: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Consolas, monospace;
+  --app-bar-color: #f8f2e6;
 }
 
 html[data-app-theme="paper"] {
@@ -165,13 +166,21 @@ html[data-app-theme="night"] {
     linear-gradient(165deg, #0e141d 0%, #0b1017 58%, #0e151e 100%);
 }
 
+html[data-app-theme="paper"] { --app-bar-color: #faf4e8; }
+html[data-app-theme="white"] { --app-bar-color: #f4f6fa; }
+html[data-app-theme="mint"] { --app-bar-color: #eefaf5; }
+html[data-app-theme="blue"] { --app-bar-color: #eef6ff; }
+html[data-app-theme="rose"] { --app-bar-color: #fff1f2; }
+html[data-app-theme="night"] { --app-bar-color: #000000; }
+
 * { box-sizing: border-box; }
-html { color-scheme: light; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+html { color-scheme: light; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; background: var(--app-page-background, var(--bg)); }
 html, body { max-width: 100%; overflow-x: hidden; }
 
 body {
   margin: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   color: var(--text);
   font-family: var(--font-sans);
   background: var(--app-page-background,
@@ -3185,6 +3194,17 @@ html[data-app-theme="night"] .source-option-shell:nth-child(4n+4) .source-option
 .reader-content p { margin: 0 0 0.92em; text-indent: 2em; orphans: 2; widows: 2; }
 .reader-chapter-block { display: contents; }
 .reader-image-figure { margin: 0 0 1.2em; text-align: center; }
+.reader-image-fallback {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+.reader-image-fallback a { color: var(--accent); text-decoration: underline; }
+.reader-image-figure.has-image-error .reader-image {
+  min-height: 48px;
+  background: var(--bg-soft);
+}
 .reader-image {
   display: block;
   width: auto;
