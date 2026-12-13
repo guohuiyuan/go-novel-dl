@@ -3987,14 +3987,19 @@ function layoutReaderPages(options = {}) {
 
   readerState.pageWidth = width;
   if (readerState.imageMode) {
-    readerState.pageCount = 1;
-    readerState.pageIndex = 0;
     readerContent.style.width = "100%";
     readerContent.style.height = "auto";
     readerContent.style.columnWidth = "auto";
     readerContent.style.columnGap = "0";
     readerContent.style.transform = "translate3d(0, 0, 0)";
-    if (readerPageMeter) readerPageMeter.hidden = true;
+    const pageHeight = Math.max(1, readerPageViewport.clientHeight - 12);
+    const requestedPage = Number.isFinite(Number(options.pageIndex))
+      ? Math.max(0, Math.floor(Number(options.pageIndex)))
+      : Math.max(0, readerState.pageIndex);
+    readerState.pageIndex = requestedPage;
+    const maxScroll = Math.max(0, readerPageViewport.scrollHeight - readerPageViewport.clientHeight);
+    readerPageViewport.scrollTop = Math.min(maxScroll, requestedPage * pageHeight);
+    updateReaderImagePageMeter();
     return;
   }
   readerContent.style.width = `${width}px`;
@@ -4020,8 +4025,16 @@ function scheduleReaderPageLayout(pageIndex = readerState.pageIndex) {
 
 function setReaderPagePosition(index, options = {}) {
   if (readerState.imageMode) {
-    readerState.pageIndex = 0;
-    if (readerPageMeter) readerPageMeter.hidden = true;
+    const requested = Math.max(0, Math.floor(Number(index) || 0));
+    readerState.pageIndex = requested;
+    if (readerPageViewport) {
+      const pageHeight = Math.max(1, readerPageViewport.clientHeight - 12);
+      const maxScroll = Math.max(0, readerPageViewport.scrollHeight - readerPageViewport.clientHeight);
+      readerPageViewport.scrollTop = Math.min(maxScroll, requested * pageHeight);
+    }
+    updateReaderImagePageMeter();
+    prefetchReaderAdjacentChapters();
+    scheduleReaderSessionPersist();
     scheduleProgressReport(readerState.chapters[readerState.currentIndex], readerState.currentIndex);
     return;
   }
@@ -4075,12 +4088,21 @@ function updateReaderImagePageMeter() {
   if (!readerState.imageMode || !readerPageMeter || !readerPageViewport || !readerContent) return;
   const image = readerContent.querySelector(".reader-image");
   if (!image || !image.naturalHeight) return;
-  const renderedHeight = image.getBoundingClientRect().height;
   const pageHeight = Math.max(1, readerPageViewport.clientHeight - 12);
-  const total = Math.max(1, Math.ceil(renderedHeight / pageHeight));
-  const current = Math.min(total, Math.max(1, Math.floor(readerPageViewport.scrollTop / pageHeight) + 1));
+  const total = Math.max(1, Math.ceil(readerPageViewport.scrollHeight / pageHeight));
+  const atBottom = readerPageViewport.scrollTop + readerPageViewport.clientHeight >= readerPageViewport.scrollHeight - 4;
+  const current = atBottom
+    ? total
+    : Math.min(total, Math.max(1, Math.floor(readerPageViewport.scrollTop / pageHeight) + 1));
+  const previousPage = readerState.pageIndex;
+  readerState.pageCount = total;
+  readerState.pageIndex = current - 1;
   readerPageMeter.textContent = `图片 第 ${current} / ${total} 页`;
   readerPageMeter.hidden = false;
+  if (previousPage !== readerState.pageIndex) {
+    scheduleReaderSessionPersist();
+    scheduleProgressReport(readerState.chapters[readerState.currentIndex], readerState.currentIndex);
+  }
 }
 
 function scheduleReaderSessionPersist() {
