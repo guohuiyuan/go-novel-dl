@@ -378,3 +378,17 @@ func TestCiweimaoInlineImageMarkdownEmbedsDataImage(t *testing.T) {
 		t.Fatalf("unexpected inline image markdown prefix: %q", markdown[:min(80, len(markdown))])
 	}
 }
+
+func TestCiweimaoRankHTTPPathUsesWeeklyPages(t *testing.T) {
+	cases := map[string]string{
+		"recommend":            "/rank-index/recommend-week",
+		"buy":                  "/rank-index/buy-week",
+		"get-update-most-week": "/rank-index/get-update-most-week",
+		"no-vip-click":         "/rank-index/no-vip-click-week",
+	}
+	for input, want := range cases {
+		if got := ciweimaoRankHTTPPath(input); got != want {
+			t.Fatalf("ciweimaoRankHTTPPath(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

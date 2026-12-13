@@ -57,7 +57,7 @@ func (s *CiweimaoSite) DiscoveryBooks(ctx context.Context, listID string, limit 
 		if rankID == "" {
 			return nil, fmt.Errorf("ciweimao rank id is empty")
 		}
-		markup, err := s.html.Get(ctx, ciweimaoURL("/rank-index/"+rankID))
+		markup, err := s.getCiweimaoRankMarkup(ctx, rankID)
 		if err != nil {
 			return nil, err
 		}
@@ -75,6 +75,28 @@ func (s *CiweimaoSite) DiscoveryBooks(ctx context.Context, listID string, limit 
 	default:
 		return nil, fmt.Errorf("ciweimao discovery list %q not found", listID)
 	}
+}
+
+func (s *CiweimaoSite) getCiweimaoRankMarkup(ctx context.Context, rankID string) (string, error) {
+	markup, err := s.html.Get(ctx, ciweimaoURL("/rank-index/"+rankID))
+	if err == nil {
+		return markup, nil
+	}
+	// Some networks receive plain HTTP on ciweimao's 443 port, which makes the
+	// HTTPS client fail with "server gave HTTP response to HTTPS client". The
+	// weekly rank pages are available over HTTP, so use them as a fallback.
+	return s.html.Get(ctx, "http://www.ciweimao.com"+ciweimaoRankHTTPPath(rankID))
+}
+
+func ciweimaoRankHTTPPath(rankID string) string {
+	rankID = strings.TrimSpace(rankID)
+	if rankID == "" {
+		return "/rank-index/recommend-week"
+	}
+	if !strings.HasSuffix(rankID, "-week") {
+		rankID += "-week"
+	}
+	return "/rank-index/" + rankID
 }
 
 func parseCiweimaoDiscoveryRankResults(markup string, limit int) ([]model.SearchResult, error) {
