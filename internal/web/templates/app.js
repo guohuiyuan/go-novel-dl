@@ -1,7 +1,7 @@
 const root = window.__NOVEL_DL__.root;
 const defaultSources = window.__NOVEL_DL__.defaultSources || [];
 const allSources = window.__NOVEL_DL__.allSources || [];
-const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader", "ciweimao"];
+const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader", "ciweimao", "fanqienovel"];
 const defaultPageSize = window.__NOVEL_DL__.pageSize || 50;
 const initialGeneralConfig = window.__NOVEL_DL__.generalConfig || {};
 const initialPageSize = normalizeSearchPageSize((initialGeneralConfig && initialGeneralConfig.web_page_size) || defaultPageSize, defaultPageSize);
@@ -6031,6 +6031,11 @@ function renderSiteConfigHelp(siteKey) {
   if (siteKey === "ciweimao") {
     siteConfigHintNode.textContent = "刺猬猫普通章节无需配置；VIP 图片章节需要有权访问该章的 Cookie。";
     siteCookieHelpNode.textContent = "从浏览器复制 wap.ciweimao.com 的完整 Cookie，至少包含 ci_session、login_token、reader_id；Cookie 失效时站点只返回预览图。";
+    return;
+  }
+  if (siteKey === "fanqienovel") {
+    siteConfigHintNode.textContent = "番茄小说免费章节无需配置；付费/会员章节需要配置有权访问该书的 Cookie。";
+    siteCookieHelpNode.textContent = "从浏览器复制 fanqienovel.com 的完整 Cookie。未购买或 Cookie 失效时，锁定章节只会返回试读片段，导出会跳过这些章节而不是写入残缺正文。";
     return;
   }
   siteConfigHintNode.textContent = "";

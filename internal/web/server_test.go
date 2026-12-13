@@ -375,9 +375,10 @@ func TestSettingsScriptLimitsSiteConfigChoices(t *testing.T) {
 	}
 	script := string(data)
 	for _, needle := range []string{
-		`const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader", "ciweimao"];`,
+		`const configurableSiteKeys = ["novalpie", "esjzone", "wenku8", "qqreader", "ciweimao", "fanqienovel"];`,
 		`.filter((item) => configurableSiteKeys.includes(item.key))`,
 		`siteKey === "ciweimao"`,
+		`siteKey === "fanqienovel"`,
 	} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected app.js to contain %s", needle)

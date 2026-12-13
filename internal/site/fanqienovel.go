@@ -597,14 +597,17 @@ func (s *FanqieNovelSite) FetchChapter(ctx context.Context, bookID string, chapt
 	if chapterData == nil {
 		return chapter, fmt.Errorf("fanqienovel official reader chapter data not found")
 	}
-	if fanqieChapterIsLocked(chapterData) {
-		return chapter, fmt.Errorf("番茄章节已锁定或需要付费，当前账号无权下载；请配置有权访问该书的 fanqienovel Cookie")
-	}
 	if actualBookID := stringValue(chapterData["bookId"]); actualBookID != "" && strings.TrimSpace(bookID) != "" && actualBookID != strings.TrimSpace(bookID) {
 		return chapter, fmt.Errorf("fanqienovel chapter book mismatch: expected %s, got %s", bookID, actualBookID)
 	}
 	rawContent := stringValue(chapterData["content"])
+	if fanqieChapterFallbackPage(rawContent) {
+		return chapter, fmt.Errorf("番茄阅读页返回了浏览器转码提示而非正文，请配置 fanqienovel Cookie 或稍后重试")
+	}
 	if strings.TrimSpace(rawContent) == "" {
+		if fanqieChapterIsLocked(chapterData) {
+			return chapter, fmt.Errorf("番茄章节已锁定或需要付费，当前账号无权下载；请配置有权访问该书的 fanqienovel Cookie")
+		}
 		return chapter, fmt.Errorf("番茄官方阅读页未返回正文；如章节需要登录或购买，请配置有权访问该书的 Cookie")
 	}
 	doc, err := parseHTML(rawContent)
@@ -620,13 +623,33 @@ func (s *FanqieNovelSite) FetchChapter(ctx context.Context, bookID string, chapt
 		}
 	}
 	if len(paragraphs) == 0 {
+		if fanqieChapterIsLocked(chapterData) {
+			return chapter, fmt.Errorf("番茄章节已锁定或需要付费，当前账号无权下载；请配置有权访问该书的 fanqienovel Cookie")
+		}
 		return chapter, fmt.Errorf("fanqienovel parsed paragraph content is empty")
+	}
+	if fanqieChapterIsLocked(chapterData) {
+		contentLength := 0
+		for _, paragraph := range paragraphs {
+			contentLength += len([]rune(paragraph))
+		}
+		// Locked chapters may expose the complete body or only a short
+		// preview. Compare against the advertised word count so a preview is
+		// never written into the exported TXT as if it were the chapter.
+		minLength := 100
+		if expected := int(int64Value(chapterData["chapterWordNumber"])); expected > 0 && expected/2 > minLength {
+			minLength = expected / 2
+		}
+		if contentLength < minLength {
+			return chapter, fmt.Errorf("番茄章节已锁定或需要付费，当前账号无权下载；请配置有权访问该书的 fanqienovel Cookie")
+		}
 	}
 	if strings.TrimSpace(chapter.Title) == "" {
 		chapter.Title = applySubstMap(fanqieStripVoiceMarkers(stringValue(chapterData["title"])), fanqieMap)
 	}
 	chapter.Content = strings.Join(paragraphs, "\n")
 	chapter.URL = readerURL
+	chapter.Locked = false
 	chapter.Downloaded = true
 	return chapter, nil
 }
@@ -860,6 +883,21 @@ func fanqieSearchResult(value any) (model.SearchResult, bool) {
 	}, true
 }
 
+func fanqieChapterFallbackPage(content string) bool {
+	for _, marker := range []string{
+		"当前浏览器转码失败",
+		"请退出“阅读模式”",
+		"请退出\"阅读模式\"",
+		"返回“原网页”",
+		"返回\"原网页\"",
+	} {
+		if strings.Contains(content, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func fanqieChapterIsLocked(chapterData map[string]any) bool {
 	for _, key := range []string{"isChapterLock", "is_chapter_lock"} {
 		if raw, ok := chapterData[key]; ok && fanqieValueIsTruthy(raw) {
@@ -995,6 +1033,7 @@ func (s *FanqieNovelSite) parseDirectory(body []byte) ([]model.Chapter, error) {
 				URL:    fmt.Sprintf("https://fanqienovel.com/reader/%s", itemID),
 				Volume: applySubstMap(itemVolume, fanqieMap),
 				Order:  order,
+				Locked: fanqieChapterIsLocked(item),
 			})
 		}
 	}

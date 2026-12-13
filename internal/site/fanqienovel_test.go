@@ -26,7 +26,7 @@ func TestFanqieParseDirectoryFlattensAndSorts(t *testing.T) {
 					{"itemId":"a","title":"第1章","realChapterOrder":"1"}
 				],
 				[
-					{"itemId":"d","title":"第4章","realChapterOrder":"4"},
+					{"itemId":"d","title":"第4章","realChapterOrder":"4","isChapterLock":true},
 					{"itemId":"c","title":"第3章","realChapterOrder":"3"}
 				]
 			]
@@ -46,7 +46,7 @@ func TestFanqieParseDirectoryFlattensAndSorts(t *testing.T) {
 	if chapters[0].ID != "a" || chapters[0].Order != 1 {
 		t.Fatalf("first chapter mismatch: %+v", chapters[0])
 	}
-	if chapters[3].ID != "d" || chapters[3].Order != 4 {
+	if chapters[3].ID != "d" || chapters[3].Order != 4 || !chapters[3].Locked {
 		t.Fatalf("last chapter mismatch: %+v", chapters[3])
 	}
 	if chapters[0].Volume != "第一卷：戏中人" {
@@ -659,6 +659,7 @@ func TestFanqieFetchChapterRejectsLockedContent(t *testing.T) {
 				"bookId":"book-1",
 				"isChapterLock":true,
 				"needPay":1,
+				"chapterWordNumber":"1500",
 				"content":"\u003Cp\u003EPreview only\u003C\u002Fp\u003E"
 			}}};
 		</script></body></html>`)
@@ -677,6 +678,54 @@ func TestFanqieFetchChapterRejectsLockedContent(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "已锁定") || !strings.Contains(err.Error(), "Cookie") {
 		t.Fatalf("unexpected locked chapter error: %v", err)
+	}
+}
+
+func TestFanqieFetchChapterRejectsBrowserFallbackMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<html><body><script>
+			window.__INITIAL_STATE__={"reader":{"chapterData":{
+				"bookId":"book-1",
+				"content":"\u003Cp\u003E当前浏览器转码失败：请退出“阅读模式”显示完整内容，返回“原网页”\u003C\u002Fp\u003E"
+			}}};
+		</script></body></html>`)
+	}))
+	defer server.Close()
+
+	client := server.Client()
+	client.Transport = rewriteFanqieTestURLs(server.URL, client.Transport)
+	site := &FanqieNovelSite{client: client, html: NewHTMLSite(client)}
+	if _, err := site.FetchChapter(context.Background(), "book-1", model.Chapter{ID: "456"}); err == nil || !strings.Contains(err.Error(), "转码") {
+		t.Fatalf("expected browser fallback error, got %v", err)
+	}
+}
+
+func TestFanqieFetchChapterAcceptsLockedFullBody(t *testing.T) {
+	body := strings.Repeat("正文", 100)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<html><body><script>
+			window.__INITIAL_STATE__={"reader":{"chapterData":{
+				"bookId":"book-1",
+				"isChapterLock":true,
+				"needPay":0,
+				"chapterWordNumber":"200",
+				"content":"\u003Cp\u003E%s\u003C\u002Fp\u003E"
+			}}};
+		</script></body></html>`, body)
+	}))
+	defer server.Close()
+
+	client := server.Client()
+	client.Transport = rewriteFanqieTestURLs(server.URL, client.Transport)
+	site := &FanqieNovelSite{client: client, html: NewHTMLSite(client)}
+	chapter, err := site.FetchChapter(context.Background(), "book-1", model.Chapter{ID: "456", Locked: true})
+	if err != nil {
+		t.Fatalf("locked full body should be accepted: %v", err)
+	}
+	if chapter.Content != body || !chapter.Downloaded || chapter.Locked {
+		t.Fatalf("unexpected downloaded chapter: %+v", chapter)
 	}
 }
 
