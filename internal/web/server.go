@@ -152,6 +152,9 @@ type paginatedSearchResponse struct {
 }
 
 func Start(port string, shouldOpenBrowser bool, configPath string, cliPageSize int) error {
+	if os.Getenv("NOVEL_DL_DESKTOP_EXE") != "" {
+		return StartAt(net.JoinHostPort("127.0.0.1", port), false, configPath, cliPageSize)
+	}
 	return StartAt(":"+port, shouldOpenBrowser, configPath, cliPageSize)
 }
 
@@ -440,6 +443,11 @@ func newRouter(service *Service) *gin.Engine {
 	group.GET("/api/version", func(c *gin.Context) {
 		c.JSON(http.StatusOK, currentVersionInfo())
 	})
+	installer := currentDesktopInstaller()
+	if installer != nil {
+		group.POST("/api/version/install", installer.install)
+		group.GET("/api/version/progress", installer.reportProgress)
+	}
 	group.POST("/api/version/check", func(c *gin.Context) {
 		var req struct {
 			Mirror string `json:"mirror"`
@@ -451,6 +459,7 @@ func newRouter(service *Service) *gin.Engine {
 			}
 		}
 		result := checkLatestVersion(c.Request.Context(), req.Mirror)
+		installer.addActions(&result, c.Request)
 		c.JSON(http.StatusOK, result)
 	})
 	group.GET("/api/general-config", func(c *gin.Context) {

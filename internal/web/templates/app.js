@@ -34,6 +34,8 @@ let temporaryWarningDialogTimer = 0;
 const TEMPORARY_WARNING_AUTO_HIDE_MS = 8000;
 const VERSION_AUTO_CHECK_KEY = "novel-dl:update_checked_at";
 const VERSION_AUTO_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+let versionBusy = false;
+let remindedVersion = "";
 
 const warningLevelIcons = {
   danger: "⚠️",
@@ -511,12 +513,20 @@ function showToast(title, message = "", type = "info", options = {}) {
     content.appendChild(messageNode);
   }
 
-  if (options.actionLabel && options.actionURL) {
-    const action = document.createElement("a");
+  if (options.actionLabel && (options.actionURL || options.onAction)) {
+    const action = document.createElement(options.onAction ? "button" : "a");
     action.className = "app-toast-action";
-    action.href = options.actionURL;
-    action.target = "_blank";
-    action.rel = "noopener noreferrer";
+    if (options.onAction) {
+      action.type = "button";
+      action.addEventListener("click", () => {
+        close();
+        options.onAction();
+      });
+    } else {
+      action.href = options.actionURL;
+      action.target = "_blank";
+      action.rel = "noopener noreferrer";
+    }
     action.textContent = options.actionLabel;
     content.appendChild(action);
   }
@@ -856,6 +866,7 @@ function bootstrap() {
   setupVersionPanel();
   setupSettingsNavigation();
   maybeAutoCheckVersion();
+  window.setInterval(maybeAutoCheckVersion, VERSION_AUTO_CHECK_INTERVAL);
 
   clearTagFiltersButton.addEventListener("click", () => {
     if (appState.selectedSourceTags.size === 0) return;
@@ -1466,12 +1477,13 @@ function setupVersionPanel() {
 }
 
 async function runVersionCheck(options = {}) {
+  if (versionBusy || !versionCheckButton) return;
+  versionBusy = true;
+  versionCheckButton.disabled = true;
   const silent = Boolean(options.silent);
   const renderPanel = !silent || Boolean(options.renderPanel);
-  if (!silent && !versionCheckButton) return null;
   const mirror = versionMirrorNode ? versionMirrorNode.value : "";
-  if (!silent && versionCheckButton) {
-    versionCheckButton.disabled = true;
+  if (!silent) {
     versionCheckButton.classList.add("is-loading");
   }
   if (renderPanel) {
@@ -1491,25 +1503,22 @@ async function runVersionCheck(options = {}) {
       if (renderPanel) setVersionResult({ kind: "error", text: `检查失败：${payload.error}` });
       return payload;
     }
-    if (renderPanel) {
+    if (renderPanel || payload.comparison > 0) {
       renderVersionResult(payload, { notify: Boolean(options.notify) });
-    } else if (options.notify) {
-      notifyVersionUpdateIfNeeded(payload);
     }
     return payload;
   } catch (error) {
     if (renderPanel) setVersionResult({ kind: "error", text: `检查失败：${error.message}` });
     return null;
   } finally {
-    if (!silent && versionCheckButton) {
-      versionCheckButton.disabled = false;
-      versionCheckButton.classList.remove("is-loading");
-    }
+    versionBusy = false;
+    versionCheckButton.disabled = false;
+    versionCheckButton.classList.remove("is-loading");
   }
 }
 
 function maybeAutoCheckVersion() {
-  if (!versionInfo || !versionInfo.current) return;
+  if (versionBusy || !versionInfo.current) return;
   const now = Date.now();
   try {
     const last = Number(window.localStorage.getItem(VERSION_AUTO_CHECK_KEY) || "0");
@@ -1521,78 +1530,123 @@ function maybeAutoCheckVersion() {
 }
 
 function renderVersionResult(payload, options = {}) {
-  const current = (payload.current || "").replace(/^v/, "");
-  const latest = (payload.latest || "").replace(/^v/, "");
+  if (!versionResultNode) return;
+  const { current, latest, update_mode: mode, update_size: size } = payload;
   if (!latest) {
     setVersionResult({ kind: "info", text: "未获取到最新版本号。" });
     return;
   }
-  const cmp = compareSemver(latest, current);
-  const mirrorTag = payload.mirror_used ? ` · 镜像 ${payload.mirror_used}` : "";
-  const releaseLink = payload.html_url
-    ? `<a href="${payload.html_url}" target="_blank" rel="noopener noreferrer">查看 Release</a>`
-    : "";
-  const publishedAt = payload.published_at ? `（发布于 ${formatDate(payload.published_at)}）` : "";
-
-  if (cmp > 0) {
-    setVersionResult({
-      kind: "warning",
-      html: `<strong>有新版本：v${latest}</strong>${publishedAt}<br>当前 v${current}${mirrorTag}<br>${releaseLink}`,
-    });
-    if (options.notify) showVersionUpdateReminder(payload, latest, current);
-  } else if (cmp === 0) {
-    setVersionResult({
-      kind: "ok",
-      html: `已是最新版本 <strong>v${current}</strong>${mirrorTag}<br>${releaseLink}`,
-    });
-  } else {
-    setVersionResult({
-      kind: "info",
-      html: `当前 v${current} 高于 GitHub 最新发布 v${latest}${mirrorTag}<br>${releaseLink}`,
-    });
-  }
-}
-
-function notifyVersionUpdateIfNeeded(payload) {
-  const current = (payload.current || "").replace(/^v/, "");
-  const latest = (payload.latest || "").replace(/^v/, "");
-  if (!latest || compareSemver(latest, current) <= 0) return false;
-  showVersionUpdateReminder(payload, latest, current);
-  return true;
-}
-
-function showVersionUpdateReminder(payload, latest, current) {
-  const releaseURL = payload.html_url || (versionInfo.repo ? `https://github.com/${versionInfo.repo}/releases/latest` : "");
-  const message = current ? `当前 v${current}，最新 v${latest}` : `最新 v${latest}`;
-  showToast("发现新版本", message, "warning", {
-    actionLabel: "查看 Release",
-    actionURL: releaseURL,
-    duration: 8000,
+  const cmp = payload.comparison;
+  const mirror = payload.mirror_used ? ` · 镜像 ${payload.mirror_used}` : "";
+  const published = payload.published_at ? ` · ${formatDate(payload.published_at)}` : "";
+  const summary = cmp > 0
+    ? `v${current} → v${latest}${size ? " · " + size : ""}${published}`
+    : cmp === 0 ? `已是最新版本 v${current}` : `当前 v${current} 高于最新发布 v${latest}`;
+  const restart = mode === "restart";
+  setVersionResult({
+    kind: restart || cmp === 0 ? "ok" : cmp > 0 ? "warning" : "info",
+    text: restart ? "更新已安装，请退出应用后重新打开。" : summary + mirror,
   });
+  const link = document.createElement("a");
+  link.href = `https://github.com/${versionInfo.repo}/releases/latest`;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "发布说明";
+  versionResultNode.append(link);
+  if (cmp <= 0 || restart) return;
+
+  const labels = { replace: "立即更新", package: "下载并打开安装包", ios: "下载未签名 IPA", cli: "复制更新命令", compose: "复制更新命令" };
+  if (Object.prototype.hasOwnProperty.call(labels, mode)) {
+    const action = document.createElement("button");
+    action.type = "button";
+    action.id = "versionInstallButton";
+    action.className = "search-button is-compact";
+    action.textContent = labels[mode];
+    versionResultNode.append(action);
+    if (mode === "cli" || mode === "compose") {
+      const command = document.createElement("code");
+      command.textContent = mode === "compose" ? "docker compose up -d --pull always --no-deps novel-dl" : "novel-dl update";
+      versionResultNode.append(mode === "compose" ? "在宿主机 Compose 目录执行" : "在服务器执行", command);
+      action.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(command.textContent);
+          action.textContent = "已复制";
+        } catch {
+          window.getSelection()?.selectAllChildren(command);
+          action.textContent = "请手动复制";
+        }
+      };
+    } else if (mode === "ios") {
+      action.onclick = () => {
+        if (globalThis.callback?.novelDlAppState) globalThis.callback.novelDlAppState("update:ipa");
+        else window.open(link.href, "_blank", "noopener");
+      };
+      versionResultNode.append("需自行签名安装");
+    } else {
+      action.onclick = () => void installVersion(latest);
+    }
+  }
+  if (options.notify && remindedVersion !== latest) showVersionUpdateReminder(latest, current);
+}
+
+function showVersionUpdateReminder(latest, current) {
+  remindedVersion = latest;
+  showToast("发现新版本", `当前 v${current}，最新 v${latest}`, "warning", {
+    actionLabel: "查看更新",
+    onAction: () => void openSiteConfig(),
+    duration: 12000,
+  });
+}
+
+async function installVersion(version) {
+  if (versionBusy) return;
+  versionBusy = true;
+  versionCheckButton.disabled = true;
+  const params = new URLSearchParams({ version, mirror: versionMirrorNode?.value || "" });
+  setVersionResult({ kind: "info", text: "正在核对官方版本并下载更新…" });
+  let active = true;
+  let timer;
+  async function progress() {
+    try {
+      const response = await fetch(`${root}/api/version/progress`);
+      const { percent } = await response.json();
+      if (active && percent > 0) {
+        versionResultNode.textContent = percent === 100 ? "正在校验并准备安装…" : `正在下载更新 ${percent}%`;
+      }
+    } catch { /* The installation response reports failures. */ }
+    if (active) timer = setTimeout(progress, 1000);
+  }
+  timer = setTimeout(progress, 1000);
+  try {
+    const response = await fetch(`${root}/api/version/install?${params}`, {
+      method: "POST",
+      headers: { "X-Requested-With": "XMLHttpRequest" },
+    });
+    const result = await response.json();
+    if (!response.ok || (!result.restart_required && !result.installer_opened)) {
+      throw new Error(result.error || "请重新检查更新");
+    }
+    const text = result.restart_required
+      ? `v${version} 已安装，请退出应用后重新打开。`
+      : "请按系统提示完成安装。若需授权，授权后可重新检查并安装。";
+    setVersionResult({ kind: "ok", text });
+    showToast(result.restart_required ? "更新完成" : "已打开安装包", text, "success");
+  } catch (error) {
+    setVersionResult({ kind: "error", text: `更新失败，${error.message}` });
+    showToast("更新失败", error.message, "error");
+  } finally {
+    active = false;
+    clearTimeout(timer);
+    versionCheckButton.disabled = false;
+    versionBusy = false;
+  }
 }
 
 function setVersionResult(opts) {
   if (!versionResultNode) return;
   versionResultNode.hidden = false;
   versionResultNode.dataset.kind = opts.kind || "info";
-  if (opts.html) {
-    versionResultNode.innerHTML = opts.html;
-  } else {
-    versionResultNode.textContent = opts.text || "";
-  }
-}
-
-function compareSemver(a, b) {
-  const pa = (a || "").split(/[.+-]/).map((part) => Number.parseInt(part, 10));
-  const pb = (b || "").split(/[.+-]/).map((part) => Number.parseInt(part, 10));
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i += 1) {
-    const ai = Number.isFinite(pa[i]) ? pa[i] : 0;
-    const bi = Number.isFinite(pb[i]) ? pb[i] : 0;
-    if (ai > bi) return 1;
-    if (ai < bi) return -1;
-  }
-  return 0;
+  versionResultNode.textContent = opts.text || "";
 }
 
 function formatDate(iso) {

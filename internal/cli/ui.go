@@ -14,6 +14,7 @@ import (
 
 	"github.com/guohuiyuan/go-novel-dl/internal/app"
 	"github.com/guohuiyuan/go-novel-dl/internal/model"
+	"github.com/guohuiyuan/go-novel-dl/internal/web"
 )
 
 type uiState int
@@ -72,6 +73,8 @@ type interactiveModel struct {
 	selected      map[int]struct{}
 	cursor        int
 	status        string
+	cancelUpdate  context.CancelFunc
+	updateOffer   string
 	lastExported  []string
 	countsLoading bool
 	pageSize      int
@@ -134,9 +137,25 @@ func (m interactiveModel) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+type updateResult struct{ message, version string }
+
 func (m interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case updateResult:
+		m.cancelUpdate = nil
+		m.updateOffer, m.status = msg.version, msg.message
+		if msg.version != "" {
+			m.status += "，再按 F8 安装，Esc 取消"
+		}
+		return m, nil
 	case tea.KeyMsg:
+		if m.cancelUpdate != nil {
+			if msg.Type == tea.KeyEsc || msg.String() == "ctrl+c" {
+				m.cancelUpdate()
+				m.status = "正在取消更新…"
+			}
+			return m, nil
+		}
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
@@ -159,6 +178,32 @@ func (m interactiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m interactiveModel) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		if msg.Type == tea.KeyF8 {
+			expected := m.updateOffer
+			ctx, cancel := context.WithCancel(m.ctx)
+			m.cancelUpdate = cancel
+			m.status = "正在检查新版…"
+			if expected != "" {
+				m.status = "正在下载、校验并安装，Esc 取消…"
+			}
+			return m, func() tea.Msg {
+				defer cancel()
+				message, latest, err := web.UpdateCLI(ctx, expected == "", expected)
+				if err != nil && ctx.Err() != nil {
+					return updateResult{message: "已取消更新"}
+				}
+				if err != nil {
+					return updateResult{message: "更新失败：" + err.Error()}
+				}
+				return updateResult{message: message, version: latest}
+			}
+		}
+		if m.updateOffer != "" {
+			m.updateOffer, m.status = "", ""
+			if msg.Type == tea.KeyEsc {
+				return m, nil
+			}
+		}
 		switch msg.String() {
 		case "enter":
 			keyword := strings.TrimSpace(m.textInput.Value())
@@ -324,7 +369,7 @@ func (m interactiveModel) View() string {
 		builder.WriteString("搜索关键字\n")
 		builder.WriteString(m.textInput.View() + "\n\n")
 		builder.WriteString(uiHintStyle.Render("当前渠道: "+m.scopeLabel()) + "\n")
-		builder.WriteString(uiHintStyle.Render("按键: Enter 搜索，q 退出") + "\n")
+		builder.WriteString(uiHintStyle.Render("按键: Enter 搜索，F8 检查更新，q 退出") + "\n")
 	case uiStateSearching:
 		builder.WriteString(fmt.Sprintf("%s 正在搜索 %q\n", m.spinner.View(), m.keyword))
 		builder.WriteString(uiHintStyle.Render("当前渠道: "+m.scopeLabel()) + "\n")

@@ -17,6 +17,7 @@ FROM alpine:3.22
 RUN apk --no-cache add ca-certificates tzdata
 
 ENV TZ=Asia/Shanghai
+ENV NOVEL_DL_CONTAINER=1
 
 RUN adduser -D -s /bin/sh appuser
 

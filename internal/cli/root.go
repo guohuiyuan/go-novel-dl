@@ -44,6 +44,7 @@ func NewRootCmd() *cobra.Command {
 		newConfigCmd(),
 		newCleanCmd(),
 		newWebCmd(),
+		newUpdateCmd(),
 	)
 
 	return cmd

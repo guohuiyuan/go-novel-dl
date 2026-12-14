@@ -188,6 +188,10 @@ fn start_backend(
         .arg("-p")
         .arg(server_config::PORT)
         .current_dir(app_data_dir);
+    // The running Go server is a temporary copy. Only the launcher is updatable.
+    if let Ok(launcher) = env::current_exe() {
+        cmd.env("NOVEL_DL_DESKTOP_EXE", launcher);
+    }
 
     if let Some(file) = log_file {
         if let Ok(stdout) = file.try_clone() {
@@ -260,24 +264,18 @@ fn is_server_ready() -> bool {
     )));
 
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET {}healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         server_config::URL_PATH
     );
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
 
-    let mut response = [0_u8; 128];
-    let bytes_read = match stream.read(&mut response) {
-        Ok(bytes_read) => bytes_read,
-        Err(_) => return false,
-    };
-    if bytes_read == 0 {
+    let mut response = Vec::new();
+    if stream.take(4096).read_to_end(&mut response).is_err() {
         return false;
     }
-
-    let head = String::from_utf8_lossy(&response[..bytes_read]);
-    head.contains(" 200 ") || head.contains(" 301 ") || head.contains(" 302 ")
+    response.starts_with(b"HTTP/1.1 200 ")
 }
 
 fn open_log_file(log_path: &Path) -> io::Result<std::fs::File> {

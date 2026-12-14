@@ -1338,6 +1338,10 @@ h3 { font-size: 14px; font-weight: 700; color: var(--text); }
 .app-toast-info .app-toast-title { color: var(--accent-strong); }
 .app-toast-message { font-size: 12px; color: var(--muted); line-height: 1.5; word-break: break-word; }
 .app-toast-action {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
   justify-self: start;
   margin-top: 2px;
   font-size: 12.5px;
@@ -3569,6 +3573,8 @@ html[data-app-theme="night"] .source-option-shell:nth-child(4n+4) .source-option
   background: var(--bg-soft);
   color: var(--text);
 }
+.version-result:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; overflow-wrap: anywhere; }
+.version-result code { user-select: all; }
 .version-result a { color: var(--accent-strong); text-decoration: underline; }
 .version-result[data-kind="ok"] { background: rgba(22, 163, 74, 0.12); border-color: rgba(22, 163, 74, 0.34); color: #15803d; }
 .version-result[data-kind="warning"] { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.38); color: #92400e; }

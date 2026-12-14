@@ -6,12 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/guohuiyuan/go-novel-dl/internal/version"
+	"golang.org/x/mod/semver"
 )
 
 // versionMirror describes one channel for fetching the GitHub release JSON.
@@ -26,6 +31,7 @@ type versionMirror struct {
 
 var versionMirrors = []versionMirror{
 	{Key: "direct", Label: "GitHub 官方", Prefix: ""},
+	{Key: "edgeone", Label: "EdgeOne 镜像", Prefix: updateMirrorURL + "/"},
 	{Key: "ghproxy", Label: "ghproxy.com 镜像", Prefix: "https://ghproxy.com/"},
 	{Key: "gh-proxy", Label: "gh-proxy.com 镜像", Prefix: "https://gh-proxy.com/"},
 	{Key: "mirror-ghproxy", Label: "mirror.ghproxy.com 镜像", Prefix: "https://mirror.ghproxy.com/"},
@@ -48,28 +54,109 @@ func currentVersionInfo() versionInfo {
 
 // versionCheckResult is returned from /api/version/check.
 type versionCheckResult struct {
-	Current     string `json:"current"`
-	Latest      string `json:"latest,omitempty"`
-	Name        string `json:"name,omitempty"`
-	HTMLURL     string `json:"html_url,omitempty"`
-	PublishedAt string `json:"published_at,omitempty"`
-	MirrorUsed  string `json:"mirror_used,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Current     string        `json:"current"`
+	Latest      string        `json:"latest,omitempty"`
+	Comparison  int           `json:"comparison"`
+	Name        string        `json:"name,omitempty"`
+	HTMLURL     string        `json:"html_url,omitempty"`
+	PublishedAt string        `json:"published_at,omitempty"`
+	MirrorUsed  string        `json:"mirror_used,omitempty"`
+	Error       string        `json:"error,omitempty"`
+	Mode        string        `json:"update_mode,omitempty"`
+	Size        string        `json:"update_size,omitempty"`
+	Assets      []githubAsset `json:"-"`
 }
 
 // githubReleaseResponse mirrors the subset of fields we need from the GitHub
 // `releases/latest` endpoint.
 type githubReleaseResponse struct {
-	TagName     string `json:"tag_name"`
-	Name        string `json:"name"`
-	HTMLURL     string `json:"html_url"`
-	PublishedAt string `json:"published_at"`
+	Assets      []githubAsset `json:"assets"`
+	TagName     string        `json:"tag_name"`
+	Name        string        `json:"name"`
+	HTMLURL     string        `json:"html_url"`
+	PublishedAt string        `json:"published_at"`
+}
+
+type githubAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
+	Digest             string `json:"digest"`
 }
 
 const (
 	versionCheckTimeout = 10 * time.Second
 	githubAPIBase       = "https://api.github.com"
+	officialRepoURL     = "https://github.com/" + version.Repo
+	updateMirrorURL     = "https://edgeone.gh-proxy.com"
 )
+
+func compareVersions(latest, current string) int {
+	if !semver.IsValid("v"+current) || !semver.IsValid("v"+latest) {
+		return 0
+	}
+	return semver.Compare("v"+latest, "v"+current)
+}
+
+func updateSize(size int64) string { return fmt.Sprintf("%.1f MB", float64(size)/(1<<20)) }
+
+func localUpdateRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil || (host != "localhost" && !net.ParseIP(host).IsLoopback()) {
+		return false
+	}
+	remote, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && net.ParseIP(remote).IsLoopback() && r.Header.Get("Forwarded") == "" &&
+		r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("X-Real-IP") == ""
+}
+
+func (d *desktopInstaller) addActions(result *versionCheckResult, req *http.Request) {
+	if result.Comparison <= 0 {
+		return
+	}
+	if d == nil {
+		switch {
+		case os.Getenv("NOVEL_DL_CONTAINER") == "1":
+			result.Mode = "compose"
+		case runtime.GOOS == "ios":
+			for _, a := range result.Assets {
+				if a.Name == "novel-dl-ios-unsigned.ipa" {
+					result.Mode = "ios"
+					break
+				}
+			}
+		case os.Getenv("NOVEL_DL_DESKTOP_EXE") == "" && runtime.GOOS != "android":
+			result.Mode = "cli"
+		}
+		return
+	}
+	if !localUpdateRequest(req) {
+		return
+	}
+	if d.installed.Load() {
+		result.Mode = "restart"
+		return
+	}
+	for _, a := range result.Assets {
+		if a.Name == d.archive {
+			result.Size = updateSize(a.Size)
+			result.Mode = "replace"
+			if d.openPackage != nil {
+				result.Mode = "package"
+			}
+			return
+		}
+	}
+}
+
+func (d *desktopInstaller) reportProgress(c *gin.Context) {
+	if !localUpdateRequest(c.Request) {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"percent": d.progress.Load()})
+}
 
 // checkLatestVersion fetches the latest release using either the requested
 // mirror or, if mirrorKey is empty, the first responding entry from every
@@ -139,11 +226,14 @@ func raceVersionMirrors(parent context.Context, repo, current string) versionChe
 }
 
 func buildVersionResult(current string, mirror versionMirror, release githubReleaseResponse) versionCheckResult {
+	latest := strings.TrimPrefix(strings.TrimSpace(release.TagName), "v")
 	return versionCheckResult{
+		Assets:      release.Assets,
 		Current:     current,
-		Latest:      strings.TrimPrefix(strings.TrimSpace(release.TagName), "v"),
+		Latest:      latest,
+		Comparison:  compareVersions(latest, current),
 		Name:        strings.TrimSpace(release.Name),
-		HTMLURL:     strings.TrimSpace(release.HTMLURL),
+		HTMLURL:     officialRepoURL + "/releases/latest",
 		PublishedAt: strings.TrimSpace(release.PublishedAt),
 		MirrorUsed:  mirror.Key,
 	}
@@ -181,7 +271,7 @@ func fetchLatestRelease(ctx context.Context, repo string, mirror versionMirror) 
 	if err != nil {
 		return githubReleaseResponse{}, fmt.Errorf("请求失败: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
 		return githubReleaseResponse{}, errors.New("未发布过 release")
@@ -198,8 +288,8 @@ func fetchLatestRelease(ctx context.Context, repo string, mirror versionMirror) 
 	if err := json.Unmarshal(body, &release); err != nil {
 		return githubReleaseResponse{}, fmt.Errorf("解析 JSON 失败: %w", err)
 	}
-	if strings.TrimSpace(release.TagName) == "" {
-		return githubReleaseResponse{}, errors.New("响应缺少 tag_name")
+	if !semver.IsValid(strings.TrimSpace(release.TagName)) {
+		return githubReleaseResponse{}, errors.New("发布版本号无效")
 	}
 	return release, nil
 }

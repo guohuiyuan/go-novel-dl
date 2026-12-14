@@ -164,6 +164,7 @@ func main() {
 	}
 	os.Setenv("NOVEL_DL_SITE_DB", filepath.Join(dataDir, "data", "site_catalog.db"))
 	configureLogging(dataDir)
+	configureAppUpdates(dataDir)
 
 	initialNav := startInitialNavigation(appshell.DefaultPort)
 	go func() {
@@ -432,6 +433,10 @@ func (a *desktopApp) handleWebViewMessage(raw string) {
 		}
 	case strings.HasPrefix(raw, "bars:"):
 		a.applySystemBarColors(strings.TrimPrefix(raw, "bars:"))
+	case raw == "update:ipa":
+		target, _ := url.Parse("https://github.com/guohuiyuan/go-novel-dl/releases/latest/download/novel-dl-ios-unsigned.ipa")
+		a.pendingExternalOpenTo = target
+		a.window.Invalidate()
 	case strings.HasPrefix(raw, "download:"):
 		rawURL := strings.TrimSpace(strings.TrimPrefix(raw, "download:"))
 		target, err := parseDownloadURL(rawURL)

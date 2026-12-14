@@ -158,6 +158,11 @@ jobs:
 
           echo '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>NovelDL</string><key>CFBundleIdentifier</key><string>com.guohuiyuan.noveldl</string><key>CFBundleName</key><string>NovelDL</string><key>CFBundleIconFile</key><string>NovelDL</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>0.1.0</string><key>LSUIElement</key><true/></dict></plist>' > bundle/NovelDL.app/Contents/Info.plist
 
+          version="${GITHUB_REF_NAME#v}"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            plutil -insert CFBundleVersion -string "$version" bundle/NovelDL.app/Contents/Info.plist
+            plutil -replace CFBundleShortVersionString -string "$version" bundle/NovelDL.app/Contents/Info.plist
+          fi
           codesign --force --deep --sign - bundle/NovelDL.app || true
 
           cp -R bundle/NovelDL.app bundle/dmg-root/
@@ -206,6 +211,10 @@ jobs:
 
       - name: Package desktop artifacts
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            sed -i "0,/^version = .*/s//version = \"$version\"/" desktop/Cargo.toml
+          fi
           tar -czf go-novel-dl-desktop-linux-amd64.tar.gz -C desktop/target/release novel-dl-desktop
           cargo deb --manifest-path desktop/Cargo.toml --no-build --output go-novel-dl-desktop-linux-amd64.deb
           cd desktop

@@ -57,6 +57,19 @@ iOS 的 `unsigned IPA` 不能直接安装，需要使用 SideStore、AltStore �
 
 ## 版本与变更
 
+桌面版、移动版和 Web 页面会在启动时检查更新，持续打开时每 6 小时再检查一次。点击提醒中的「查看更新」，或随时进入设置点击「检查更新」。安装前请先完成下载任务。
+
+| 使用方式 | 如何更新 |
+| --- | --- |
+| Windows 桌面版、Linux 便携版和 AppImage | 点「立即更新」，完成后退出并重新打开。请保留发行包中的程序文件名，并确保所在目录可写。 |
+| macOS 桌面版、Linux DEB / RPM、Android | 点「下载并打开安装包」，按系统提示确认。Android 可能需要允许本应用安装软件，覆盖安装要求签名一致。 |
+| iOS | 下载未签名 IPA，自行签名后安装。 |
+| 命令行、交互模式 | `novel-dl update --check` 只检查，`novel-dl update` 安装。交互模式在搜索输入页按 F8 检查，再按 F8 确认，Esc 取消。 |
+| 独立 Web 服务 | 在服务器运行 `novel-dl update` 后重启服务。网页仅提供命令和发布链接。 |
+| Docker Compose | 在宿主机的 Compose 目录执行 `novel-dl update --compose` 或 `docker compose up -d --pull always --no-deps novel-dl`。 |
+
+应用内安装和命令行更新会从 GitHub 官方 API 核对版本和 SHA-256。下载可使用镜像，无法核验时会取消安装。直接替换的程序会在原目录保留一份 `.noveldl-previous` 备份，替换失败时自动尝试恢复。
+
 完整 changelog 见 [GitHub Releases](https://github.com/guohuiyuan/go-novel-dl/releases)。各版本的能力差异已并入下方对应章节，本节不再单独罗列。
 
 ## 架构概览

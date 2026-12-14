@@ -490,7 +490,11 @@ func exeAndroid(tmpDir string, tools *androidTools, bi *buildInfo, extraJars, pe
 {{end}}
 	<uses-feature android:name="android.software.leanback" android:required="false" />
 	<uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+	<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 	<application {{.IconSnip}} android:label="{{.AppName}}" android:usesCleartextTraffic="true" android:hardwareAccelerated="true">
+		<provider android:name="org.gioui.NovelDLUpdateProvider"
+			android:authorities="{{.AppID}}.updates"
+			android:exported="false" android:grantUriPermissions="true" />
 		<activity android:name="org.gioui.GioActivity"
 			android:label="{{.AppName}}"
 			android:theme="@style/Theme.GioApp"
