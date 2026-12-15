@@ -28,6 +28,9 @@ import (
 
 type webTag struct{}
 
+// Set by webresume_ios.go. Other platforms keep their own lifecycle handling.
+var watchWebView func(app.ViewEvent, string)
+
 type desktopApp struct {
 	window *app.Window
 	ops    op.Ops
@@ -166,9 +169,9 @@ func main() {
 	configureLogging(dataDir)
 	configureAppUpdates(dataDir)
 
-	initialNav := startInitialNavigation(appshell.DefaultPort)
+	window := new(app.Window)
+	initialNav := startInitialNavigation(appshell.DefaultPort, window.Invalidate)
 	go func() {
-		window := new(app.Window)
 		window.Option(
 			app.Title("NovelDL"),
 			app.StatusColor(color.NRGBA{R: 250, G: 244, B: 232, A: 255}),
@@ -220,6 +223,9 @@ func (a *desktopApp) run() error {
 		case app.DestroyEvent:
 			return evt.Err
 		case app.ViewEvent:
+			if watchWebView != nil {
+				watchWebView(evt, appshell.AppURL(appshell.DefaultPort))
+			}
 			a.requestAndroidWebViewFocus(evt)
 		case app.FrameEvent:
 			a.handleFrame(evt)
@@ -239,6 +245,9 @@ func (a *desktopApp) handleFrame(evt app.FrameEvent) {
 	a.ensureBridge(gtx)
 	a.handlePendingNavigation(gtx)
 	a.handleInitialNavigationRecovery(gtx)
+	if !a.initialNavAcked && !a.navigationFailed && !a.initialNavSentAt.IsZero() {
+		gtx.Execute(op.InvalidateCmd{At: a.initialNavSentAt.Add(initialNavRetryInterval)})
+	}
 	a.handlePendingHistoryBack(gtx)
 	a.handlePendingExternalOpen(gtx)
 }
@@ -561,9 +570,11 @@ func consumeBackShortcut(gtx layout.Context) bool {
 	}
 }
 
-func startInitialNavigation(port string) <-chan initialNavigationResult {
+func startInitialNavigation(port string, wake func()) <-chan initialNavigationResult {
 	ch := make(chan initialNavigationResult, 1)
 	go func() {
+		// Wake an idle window after the buffered result is available.
+		defer wake()
 		ctx, cancel := context.WithTimeout(context.Background(), appshell.ReadyTimeout)
 		defer cancel()
 
