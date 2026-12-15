@@ -8,6 +8,7 @@ on:
       - '.github/workflows/ios.yml'
       - 'desktop_app/**'
       - 'internal/**'
+      - 'tools/gio-cmd/**'
       - 'package_ios.sh'
       - 'go.mod'
       - 'go.sum'
@@ -18,6 +19,7 @@ on:
       - '.github/workflows/ios.yml'
       - 'desktop_app/**'
       - 'internal/**'
+      - 'tools/gio-cmd/**'
       - 'package_ios.sh'
       - 'go.mod'
       - 'go.sum'
@@ -47,6 +49,10 @@ jobs:
           echo "Xcode: $(xcodebuild -version | head -n 1)"
           echo "Go: $(go version)"
           echo "SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Test iOS bundle metadata
+        working-directory: tools/gio-cmd
+        run: GOWORK=off go test ./gogio -run '^TestIOSBundleMetadata$'
 
       - name: Build unsigned iOS package
         env:

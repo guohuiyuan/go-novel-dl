@@ -27,9 +27,26 @@
 | iOS | [未签名 IPA](https://github.com/guohuiyuan/go-novel-dl/releases/latest/download/novel-dl-ios-unsigned.ipa) | [SHA-256 校验文件](https://github.com/guohuiyuan/go-novel-dl/releases/latest/download/novel-dl-ios-unsigned.ipa.sha256) |
 
 Android 用户优先选择 `arm64-v8a`；只有分片 APK 无法安装时再使用全 ABI 兼容包。
-iOS 的 `unsigned IPA` 不能直接安装，需要使用 SideStore、AltStore 或自己的开发者证书重签。
 
-项目当前的核心形态不是“单个下载脚本”，而是一个统一运行时：
+iOS 的未签名 IPA 需要先签名才能安装。可以使用 [xtool](https://github.com/xtool-org/xtool)、SideStore、AltStore 或自己的开发者证书。
+
+### 使用 xtool 签名安装 NovelDL
+
+从上表下载 `novel-dl-ios-unsigned.ipa`。按 xtool 官方指南配置 [Linux 或 Windows（WSL 2）](https://xtool.sh/documentation/xtool/installation-linux/) 或 [macOS](https://xtool.sh/documentation/xtool/installation-macos/)。
+
+用 USB 连接并解锁 iPhone 或 iPad，在设备上信任这台电脑。进入 IPA 所在目录，运行以下命令。
+
+```bash
+xtool devices --no-wait
+xtool auth login
+xtool install ./novel-dl-ios-unsigned.ipa
+```
+
+第一条命令应列出目标设备。若列表为空，请先检查 USB 连接，使用 WSL 2 时还要确认 WSL 能访问设备。已登录可跳过第二条命令。安装后打开 NovelDL，按系统提示启用开发者模式或在「设置 → 通用 → VPN 与设备管理」中信任自己签名使用的开发者账号。
+
+## 项目结构
+
+命令行、Web 和桌面应用共用以下模块。
 
 - `internal/app.Runtime` 负责组装 `Config / Registry / Library / Pipeline / Exporter / State / Progress`
 - `internal/site` 负责站点适配与 URL 解析
@@ -63,7 +80,7 @@ iOS 的 `unsigned IPA` 不能直接安装，需要使用 SideStore、AltStore �
 | --- | --- |
 | Windows 桌面版、Linux 便携版和 AppImage | 点「立即更新」，完成后退出并重新打开。请保留发行包中的程序文件名，并确保所在目录可写。 |
 | macOS 桌面版、Linux DEB / RPM、Android | 点「下载并打开安装包」，按系统提示确认。Android 可能需要允许本应用安装软件，覆盖安装要求签名一致。 |
-| iOS | 下载未签名 IPA，自行签名后安装。 |
+| iOS | 下载新版 IPA，沿用原来的 Apple 账号和签名工具。使用 xtool 的用户可参考[签名安装步骤](#使用-xtool-签名安装-noveldl)。 |
 | 命令行、交互模式 | `novel-dl update --check` 只检查，`novel-dl update` 安装。交互模式在搜索输入页按 F8 检查，再按 F8 确认，Esc 取消。 |
 | 独立 Web 服务 | 在服务器运行 `novel-dl update` 后重启服务。网页仅提供命令和发布链接。 |
 | Docker Compose | 在宿主机的 Compose 目录执行 `novel-dl update --compose` 或 `docker compose up -d --pull always --no-deps novel-dl`。 |
@@ -686,7 +703,7 @@ IOS_UNSIGNED_ONLY=1 ./package_ios.sh
 IOS_PROVISION_PROFILE=/path/to/profile.mobileprovision ./package_ios.sh
 ```
 
-可通过 `IOS_APP_ID`、`IOS_VERSION`、`IOS_OUTPUT` 和 `IOS_MIN_SDK` 覆盖默认值。
+应用版本取自 `internal/version/version.go`，构建号默认使用 Git 提交数。可用 `IOS_VERSION=1.0.24.289` 这样的四段版本号覆盖两者，也可通过 `IOS_APP_ID`、`IOS_OUTPUT` 和 `IOS_MIN_SDK` 调整打包参数。
 未签名产物为 `novel-dl-ios-unsigned.ipa`，不能直接安装；成功构建后会同时生成
 `.sha256` 校验文件。
 

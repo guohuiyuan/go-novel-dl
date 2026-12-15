@@ -7,11 +7,15 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_VERSION="1.0.0.1"
-VERSION="${IOS_VERSION:-$DEFAULT_VERSION}"
-COMMIT_COUNT="$(git -C "$SCRIPT_DIR" rev-list --count HEAD 2>/dev/null || true)"
-if [[ -n "$COMMIT_COUNT" && "${IOS_VERSION:-}" == "" ]]; then
-  VERSION="1.0.0.${COMMIT_COUNT}"
+VERSION="${IOS_VERSION:-}"
+if [[ -z "$VERSION" ]]; then
+  APP_VERSION="$(awk -F '"' '/^const Version = / {print $2; exit}' "$SCRIPT_DIR/internal/version/version.go")"
+  if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "ERROR: expected a numeric Version in internal/version/version.go" >&2
+    exit 1
+  fi
+  COMMIT_COUNT="$(git -C "$SCRIPT_DIR" rev-list --count HEAD 2>/dev/null || true)"
+  VERSION="$APP_VERSION.${COMMIT_COUNT:-1}"
 fi
 
 IOS_APP_ID="${IOS_APP_ID:-com.guohuiyuan.noveldl}"
@@ -75,6 +79,7 @@ verify_app_bundle() {
   local executable
   local bundle_type
   local minimum_os
+  local sdk_version
   local archs
   local local_networking
   local web_content
@@ -84,6 +89,23 @@ verify_app_bundle() {
     exit 1
   fi
   plutil -lint "$plist" >/dev/null
+
+  if [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" != "${VERSION%.*}" ||
+        "$(plutil -extract CFBundleVersion raw -o - "$plist")" != "${VERSION##*.}" ]]; then
+    echo "ERROR: iOS bundle version does not match $VERSION" >&2
+    exit 1
+  fi
+  sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+  if [[ "$(plutil -extract DTSDKName raw -o - "$plist")" != "iphoneos$sdk_version" ||
+        "$(plutil -extract DTPlatformVersion raw -o - "$plist")" != "$sdk_version" ]]; then
+    echo "ERROR: iOS bundle SDK does not match iphoneos$sdk_version" >&2
+    exit 1
+  fi
+  if plutil -extract UILaunchStoryboardName raw -o - "$plist" >/dev/null 2>&1 ||
+     ! plutil -extract UILaunchScreen xml1 -o - "$plist" | grep -q '<dict'; then
+    echo "ERROR: expected a launch screen dictionary without a storyboard." >&2
+    exit 1
+  fi
 
   executable_name="$(plutil -extract CFBundleExecutable raw -o - "$plist")"
   if [[ -z "$executable_name" ]]; then
