@@ -26,8 +26,6 @@ var (
 	biquge345ChapterRe = regexp.MustCompile(`^/chapter/(\d+)/(\d+)\.html$`)
 	// biquge345PageMarkRe 匹配正文里遗留的分页标记，例如「第1/2页」。
 	biquge345PageMarkRe = regexp.MustCompile(`[（(]\s*第\s*\d+\s*/\s*\d+\s*页\s*[)）]`)
-	// biquge345SpaceRe 用于忽略空白后比对标题，正文里重复出现的章节标题行会被丢弃。
-	biquge345SpaceRe = regexp.MustCompile(`\s+`)
 )
 
 // biquge345SearchPlan 是搜索重试序列（类型 + 本轮之前的等待时长）。
@@ -45,13 +43,20 @@ var biquge345SearchPlan = []struct {
 	{"articlename", 17 * time.Second},
 }
 
-// biquge345ContentNoise 是站点注入到正文里的固定提示语。
-// 逐条精确替换而不是用正则，避免把正文里的相似表述一起删掉。
-var biquge345ContentNoise = []string{
-	"（本章未完，请点击下一页继续阅读）",
-	"(本章未完，请点击下一页继续阅读)",
-	"本章未完，请点击下一页继续阅读",
-}
+// Only decode this site's known nested escapes. The three code points
+// represent substituted glyphs in this template, not their Unicode names.
+var biquge345Text = strings.NewReplacer(
+	"（本章未完，请点击下一页继续阅读）", "",
+	"(本章未完，请点击下一页继续阅读)", "",
+	"本章未完，请点击下一页继续阅读", "",
+	"&amp;#x4b7e;", "者", "&#x4b7e;", "者",
+	"&amp;#x38c9;", "入", "&#x38c9;", "入",
+	"&amp;#x3c4f;", "右", "&#x3c4f;", "右",
+	"&amp;amp;", "&", "&amp;", "&", "&nbsp;", " ",
+	"&lt;adpos=\"top\"&gt;&lt;/ad&gt;", "",
+	"&lt;adpos=\"middle\"&gt;&lt;/ad&gt;", "",
+	"&lt;adpos=\"bottom\"&gt;&lt;/ad&gt;", "",
+)
 
 type Biquge345Site struct {
 	cfg     config.ResolvedSiteConfig
@@ -222,25 +227,45 @@ func (s *Biquge345Site) FetchChapter(ctx context.Context, bookID string, chapter
 			return n.Type == html.ElementNode && n.Data == "div" && hasClass(n, "txt")
 		})
 	}
-	lines := cleanLooseTexts(container)
-	paragraphs := make([]string, 0, len(lines))
-	for _, line := range lines {
+	chapter.Content = strings.Join(cleanLooseTexts(container), "\n")
+	chapter = CleanBiquge345Chapter(chapter)
+	if !chapter.Downloaded {
+		return chapter, fmt.Errorf("biquge345 chapter content not available: %s", chapter.ID)
+	}
+	return chapter, nil
+}
+
+// CleanBiquge345Chapter also handles cached copies from earlier versions.
+// A successful HTTP response may be a short error or a full unrelated
+// chapter followed by the site's "still typing" message.
+func CleanBiquge345Chapter(chapter model.Chapter) model.Chapter {
+	paragraphs := make([]string, 0, strings.Count(chapter.Content, "\n")+1)
+	title := strings.Join(strings.Fields(chapter.Title), "")
+	for line := range strings.SplitSeq(chapter.Content, "\n") {
 		cleaned := cleanBiquge345ContentLine(line)
+		if strings.HasPrefix(cleaned, "章节错误,暂时看不了,可以先看下一章") ||
+			strings.HasPrefix(cleaned, "章节错误，暂时看不了，可以先看下一章") ||
+			strings.HasPrefix(cleaned, "正在手打中，请稍等片刻，内容更新后") {
+			paragraphs = nil
+			break
+		}
 		if cleaned == "" || isBiquge345Ad(cleaned) {
 			continue
 		}
-		// 正文中会重复出现一次章节标题（分页标记残留），剔除它。
-		if sameBiquge345Title(cleaned, chapter.Title) {
+		if sameBiquge345Title(cleaned, title) {
 			continue
 		}
-		paragraphs = append(paragraphs, cleaned)
-	}
-	if len(paragraphs) == 0 {
-		return chapter, fmt.Errorf("biquge345 chapter content not found: %s", chapter.ID)
+		// Some pages concatenate a compact chapter heading and the first paragraph.
+		if len(paragraphs) == 0 && strings.HasPrefix(title, "第") && strings.Contains(title, "章") && !strings.HasSuffix(title, "章") {
+			cleaned = strings.TrimSpace(strings.TrimPrefix(cleaned, title))
+		}
+		if cleaned != "" {
+			paragraphs = append(paragraphs, cleaned)
+		}
 	}
 	chapter.Content = strings.Join(paragraphs, "\n")
-	chapter.Downloaded = true
-	return chapter, nil
+	chapter.Downloaded = chapter.Content != ""
+	return chapter
 }
 
 func (s *Biquge345Site) Search(ctx context.Context, keyword string, limit int) ([]model.SearchResult, error) {
@@ -392,12 +417,12 @@ func (s *Biquge345Site) populateSearchDetail(ctx context.Context, item *model.Se
 }
 
 func cleanBiquge345ContentLine(line string) string {
-	cleaned := line
-	for _, noise := range biquge345ContentNoise {
-		cleaned = strings.ReplaceAll(cleaned, noise, "")
+	cleaned := biquge345Text.Replace(line)
+	if strings.ContainsAny(cleaned, "(（") {
+		cleaned = biquge345PageMarkRe.ReplaceAllString(cleaned, "")
 	}
-	cleaned = biquge345PageMarkRe.ReplaceAllString(cleaned, "")
-	return strings.TrimSpace(cleaned)
+	// Some pages leave a solitary escaped opening bracket at a line break.
+	return strings.TrimSpace(strings.TrimSuffix(cleaned, "&lt;"))
 }
 
 func sameBiquge345Title(line, title string) bool {
@@ -405,7 +430,8 @@ func sameBiquge345Title(line, title string) bool {
 	if title == "" {
 		return false
 	}
-	return biquge345SpaceRe.ReplaceAllString(line, "") == biquge345SpaceRe.ReplaceAllString(title, "")
+	compact := strings.Join(strings.Fields(title), "")
+	return len(line) >= len(compact) && strings.Join(strings.Fields(line), "") == compact
 }
 
 func isBiquge345Ad(line string) bool {
@@ -415,6 +441,14 @@ func isBiquge345Ad(line string) bool {
 	}
 	lower := strings.ToLower(line)
 	if strings.Contains(lower, "xbiquge345.com") || strings.Contains(lower, "biquge345.com") {
+		return true
+	}
+	if line == "&lt;div&gt;" || line == "rg。rg" ||
+		strings.HasPrefix(line, "搜书名找不到,可以试试搜作者哦") ||
+		strings.HasPrefix(line, "关于登录用户跨设备保存书架的问题,已经修正了") ||
+		strings.HasPrefix(line, "本站采用Cookie技术来保存您的「阅读记录」和「书架」") ||
+		strings.HasPrefix(line, "登录用户跨设备永久保存书架的数据,建议大家登录使用") ||
+		strings.HasPrefix(line, "登录用户的「站内信」功能已经优化") {
 		return true
 	}
 	if strings.HasPrefix(line, "一秒记住") {

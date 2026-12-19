@@ -170,7 +170,19 @@ func TestEPUBExportIncludesBookInfoPageForAllPaths(t *testing.T) {
 				t.Fatalf("expected nav to include book info page, got: %s", nav)
 			}
 
+			mime := r.File[0]
+			offset, err := mime.DataOffset()
+			if err != nil || mime.Name != "mimetype" || mime.Method != zip.Store ||
+				len(mime.Extra) != 0 || offset != 30+int64(len("mimetype")) {
+				t.Fatalf("invalid EPUB mimetype header: offset=%d extra=%x err=%v", offset, mime.Extra, err)
+			}
 			opf := readZipEntry(t, r, "OEBPS/content.opf")
+			const modifiedTag = "<meta property=\"dcterms:modified\">"
+			_, tail, found := strings.Cut(opf, modifiedTag)
+			stamp, _, _ := strings.Cut(tail, "</meta>")
+			if _, err := time.Parse("2006-01-02T15:04:05Z", stamp); err != nil || !found || strings.Contains(tail, modifiedTag) {
+				t.Fatalf("expected a single UTC modification date in %s", opf)
+			}
 			if !strings.Contains(opf, `id="book-info" href="cover.xhtml"`) {
 				t.Fatalf("expected manifest to include book info page, got: %s", opf)
 			}
@@ -682,5 +694,21 @@ func TestEPUBExportSplitsChapterTitleIntoNumberAndName(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBiquge345MissingChapterMarkerIsExportOnly(t *testing.T) {
+	book := &model.Book{Site: "biquge345", ID: "1", Chapters: []model.Chapter{{ID: "1", Title: "Missing"}}}
+	for _, mark := range []bool{true, false} {
+		cfg := config.DefaultConfig().General.Output
+		cfg.RenderMissingChapter = mark
+		paths, err := New().Export(book, book.Site, cfg, t.TempDir(), []string{"txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(paths[0])
+		if err != nil || strings.Contains(string(data), "本章正文暂缺") != mark || book.Chapters[0].Content != "" {
+			t.Fatalf("mark=%v got %s err=%v", mark, data, err)
+		}
 	}
 }

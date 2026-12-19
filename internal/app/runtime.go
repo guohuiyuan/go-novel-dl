@@ -111,7 +111,7 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 		}
 		var existing *model.Book
 		if shouldReuseChapterCache(resolved.General) {
-			existing, _, err = r.Library.LoadBook(siteKey, ref.BookID, "raw")
+			existing, _, err = r.LoadStoredBook(siteKey, ref.BookID, "raw")
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return results, err
 			}
@@ -388,6 +388,18 @@ func (r *Runtime) Search(ctx context.Context, sites []string, keyword string, ov
 	return textconv.NormalizeSearchResultsLocale(results, localeStyle), nil
 }
 
+// LoadStoredBook normalizes older cached chapters before testing completeness
+// or exporting them. Reading a cache never rewrites the user's original files.
+func (r *Runtime) LoadStoredBook(siteKey, bookID, stage string) (*model.Book, string, error) {
+	book, stage, err := r.Library.LoadBook(siteKey, bookID, stage)
+	if err == nil && siteKey == "biquge345" {
+		for i, ch := range book.Chapters {
+			book.Chapters[i] = site.CleanBiquge345Chapter(ch)
+		}
+	}
+	return book, stage, err
+}
+
 func (r *Runtime) Export(siteKey string, books []model.BookRef, stage string, formats []string) ([]string, error) {
 	resolved := r.Config.ResolveSiteConfig(siteKey)
 	if len(books) == 0 {
@@ -399,7 +411,7 @@ func (r *Runtime) Export(siteKey string, books []model.BookRef, stage string, fo
 
 	created := make([]string, 0)
 	for _, ref := range books {
-		book, usedStage, err := r.Library.LoadBook(siteKey, ref.BookID, stage)
+		book, usedStage, err := r.LoadStoredBook(siteKey, ref.BookID, stage)
 		if err != nil {
 			return created, err
 		}

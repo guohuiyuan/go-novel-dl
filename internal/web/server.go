@@ -782,7 +782,7 @@ func newRouter(initial *Service) *gin.Engine {
 
 		ch := model.Chapter{ID: chapterID, Title: chapterTitle, URL: chapterURL}
 		if queryBool(c.Query("local")) {
-			result, err := service.Runtime.Library.LookupChapter(siteKey, bookID, ch)
+			result, err := service.readStoredChapter(siteKey, bookID, ch)
 			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
 				c.JSON(http.StatusNotFound, gin.H{"error": "chapter has not been downloaded to server local storage"})
 				return
@@ -1284,7 +1284,7 @@ type webExportResult struct {
 // and finally falls back to whatever is already cached so transient site
 // failures do not make a previously downloaded book impossible to export.
 func (s *Service) runExportTask(taskID string, runtime *app.Runtime, req downloadRequest) (webExportResult, error) {
-	book, _, loadErr := runtime.Library.LoadBook(req.Site, req.BookID, "")
+	book, _, loadErr := runtime.LoadStoredBook(req.Site, req.BookID, "")
 	if loadErr != nil || len(book.Chapters) == 0 {
 		return downloadBook(runtime, req, false)
 	}
@@ -1405,8 +1405,19 @@ func (s *Service) lookupChapterInLibrary(siteKey, bookID string, chapter model.C
 	if s.Runtime == nil || s.Runtime.Library == nil {
 		return model.Chapter{}, false
 	}
-	cached, err := s.Runtime.Library.LookupChapter(siteKey, bookID, chapter)
+	cached, err := s.readStoredChapter(siteKey, bookID, chapter)
 	return cached, err == nil
+}
+
+func (s *Service) readStoredChapter(siteKey, bookID string, chapter model.Chapter) (model.Chapter, error) {
+	cached, err := s.Runtime.Library.LookupChapter(siteKey, bookID, chapter)
+	if err == nil && siteKey == "biquge345" {
+		cached = site.CleanBiquge345Chapter(cached)
+		if !cached.Downloaded {
+			return model.Chapter{}, sql.ErrNoRows
+		}
+	}
+	return cached, err
 }
 
 func normalizeChapterForWeb(chapter model.Chapter, localeStyle string) model.Chapter {

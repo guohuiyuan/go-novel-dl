@@ -126,6 +126,16 @@ func (s *Service) Export(book *model.Book, site string, cfg config.OutputConfig,
 	if strings.Trim(sanitize(site), ". ") == "" || outputDir == "" {
 		return nil, fmt.Errorf("invalid export directory")
 	}
+	// Keep missing entries visible in every format without marking the
+	// stored chapters as downloaded. Subsequent downloads can retry them.
+	if site == "biquge345" && cfg.RenderMissingChapter {
+		book = book.Clone()
+		for i, ch := range book.Chapters {
+			if strings.TrimSpace(ch.Content) == "" {
+				book.Chapters[i].Content = "【本章正文暂缺，书源未返回有效内容。】"
+			}
+		}
+	}
 	created := make([]string, 0, len(formats))
 	for _, format := range formats {
 		format = strings.ToLower(strings.TrimSpace(format))
@@ -1469,10 +1479,14 @@ func decodeRasterImage(data []byte, mediaType string) (image.Image, error) {
 func writeZipFile(zw *zip.Writer, name string, data []byte) error {
 	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
 	if name == "mimetype" {
+		// OCF forbids extra fields here. A non-zero Modified would add
+		// a UT timestamp, so use only the DOS epoch (1980-01-01).
 		header.Method = zip.Store
+		header.ModifiedDate = 1<<5 | 1
+	} else {
+		header.Modified = time.Now().UTC()
 	}
 	header.SetMode(0o644)
-	header.Modified = time.Now().UTC()
 	w, err := zw.CreateHeader(header)
 	if err != nil {
 		return err
@@ -1529,6 +1543,7 @@ const esjContentOPFTemplate = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
 	"            <dc:identifier id=\"BookId\">%s</dc:identifier>\n" +
 	"            <dc:creator>%s</dc:creator>\n" +
 	"            <dc:date>%s</dc:date>\n" +
+	"            <meta property=\"dcterms:modified\">%[4]s</meta>\n" +
 	"            %s\n" +
 	"          </metadata>\n" +
 	"          <manifest>\n" +
@@ -1555,8 +1570,9 @@ const contentOPFTemplate = `<?xml version="1.0" encoding="utf-8"?>
     <dc:title>%s</dc:title>
     <dc:creator>%s</dc:creator>
     <dc:language>zh-CN</dc:language>
-		<dc:date>%s</dc:date>
-		%s
+    <dc:date>%s</dc:date>
+    <meta property="dcterms:modified">%[4]s</meta>
+    %s
   </metadata>
   <manifest>
     %s

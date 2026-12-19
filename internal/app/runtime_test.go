@@ -312,3 +312,23 @@ func TestCancelDownloadStopsWorkBeforeSaving(t *testing.T) {
 		t.Fatal("partial book saved", err)
 	}
 }
+
+func TestLoadStoredBookValidatesOldBiquge345Cache(t *testing.T) {
+	r := &Runtime{Library: store.NewLibrary(t.TempDir())}
+	book := &model.Book{Site: "biquge345", ID: "1", Chapters: []model.Chapter{
+		{ID: "1", Downloaded: true, Content: "读&amp;#x4b7e;。"},
+		{ID: "2", Downloaded: true, Content: "章节错误,暂时看不了,可以先看下一章."},
+	}}
+	if err := r.Library.SaveBookStage(book.Site, "raw", book); err != nil {
+		t.Fatal(err)
+	}
+	cached, _, err := r.LoadStoredBook(book.Site, book.ID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := &model.Book{Chapters: []model.Chapter{{ID: "1"}, {ID: "2"}}}
+	mergeExistingChapters(book.Site, plan, cached)
+	if plan.Chapters[0].Content != "读者。" || plan.Chapters[1].Downloaded || plan.Chapters[1].Content != "" {
+		t.Fatalf("unexpected cached chapters: %+v", plan.Chapters)
+	}
+}

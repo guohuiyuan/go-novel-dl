@@ -452,3 +452,35 @@ func TestBiquge345IsAdAndContentCleanup(t *testing.T) {
 		t.Fatalf("different titles should not match")
 	}
 }
+
+func TestBiquge345RejectsHTTP200Placeholders(t *testing.T) {
+	for _, body := range []string{
+		"&amp;lt;adpos=\"top\"&amp;gt;&amp;lt;/ad&amp;gt;章节错误,暂时看不了,可以先看下一章.",
+		strings.Repeat("无关内容<br>", 1000) + "正在手打中，请稍等片刻，内容更新后，请重新刷新页面，即可获取最新更新！",
+	} {
+		site := newTestBiquge345Site(&biquge345Transport{handler: func(*http.Request, string) (int, string) {
+			return http.StatusOK, "<div id='txt'>" + body + "</div>"
+		}})
+		ch, err := site.FetchChapter(context.Background(), "1", model.Chapter{ID: "2"})
+		if err == nil || ch.Downloaded || ch.Content != "" {
+			t.Fatalf("placeholder accepted: err=%v downloaded=%v bytes=%d", err, ch.Downloaded, len(ch.Content))
+		}
+	}
+}
+
+func TestBiquge345CleanCachedContent(t *testing.T) {
+	ch := model.Chapter{Title: "第1章 标题", Content: strings.Join([]string{
+		"第1章标题开头。",
+		"&lt;adpos=\"middle\"&gt;&lt;/ad&gt;读&amp;#x4b7e;进&amp;#x38c9;&amp;#x3c4f;侧。",
+		"&nbsp;搜书名找不到,可以试试搜作者哦,也许只是改名了!",
+		"本站采用Cookie技术来保存您的「阅读记录」和「书架」,说明",
+		"关于登录用户跨设备保存书架的问题,已经修正了,说明",
+		"登录用户跨设备永久保存书架的数据,建议大家登录使用",
+		"登录用户的「站内信」功能已经优化,说明",
+		"“请您继续阅读。”", "他正在手打中。", "&lt;div&gt;",
+	}, "\n")}
+	got := CleanBiquge345Chapter(ch)
+	if !got.Downloaded || got.Content != "开头。\n读者进入右侧。\n“请您继续阅读。”\n他正在手打中。" || CleanBiquge345Chapter(got) != got {
+		t.Fatalf("unexpected chapter: %+v", got)
+	}
+}
