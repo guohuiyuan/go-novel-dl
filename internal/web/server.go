@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -545,7 +546,11 @@ func newRouter(initial *Service) *gin.Engine {
 		page := queryPositiveInt(c, "chapter_page", 1)
 		size := min(queryPositiveInt(c, "chapter_page_size", defaultWebChapterPageSize), maxWebChapterPageSize)
 		if queryBool(c.Query("local")) {
-			book, total, err := service.Runtime.Library.LoadBookPage(siteKey, bookID, page, size)
+			loadPage := service.Runtime.Library.LoadBookPage
+			if queryBool(c.Query("catalog_only")) {
+				loadPage = service.Runtime.Library.LoadCatalogPage
+			}
+			book, total, err := loadPage(siteKey, bookID, page, size)
 			if err != nil {
 				c.JSON(http.StatusNotFound, gin.H{"error": "book has not been downloaded to server local storage"})
 				return
@@ -777,9 +782,13 @@ func newRouter(initial *Service) *gin.Engine {
 
 		ch := model.Chapter{ID: chapterID, Title: chapterTitle, URL: chapterURL}
 		if queryBool(c.Query("local")) {
-			result, ok := service.lookupChapterInLibrary(siteKey, bookID, ch)
-			if !ok {
+			result, err := service.Runtime.Library.LookupChapter(siteKey, bookID, ch)
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
 				c.JSON(http.StatusNotFound, gin.H{"error": "chapter has not been downloaded to server local storage"})
+				return
+			}
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read local chapter"})
 				return
 			}
 			resolved := service.Config.ResolveSiteConfig(siteKey)
@@ -788,6 +797,10 @@ func newRouter(initial *Service) *gin.Engine {
 		}
 
 		result, err := service.chapterContent(ctx, siteKey, bookID, ch)
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "chapter request timed out"})
+			return
+		}
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return

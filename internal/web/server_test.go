@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1568,6 +1570,48 @@ func TestBookDetailEndpointCachesAndDeduplicatesConcurrentRequests(t *testing.T)
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("expected cached detail request not to call DownloadPlan again, got %d", got)
 	}
+}
+
+func TestLocalCatalogAndChapterJump(t *testing.T) {
+	service := newTestService()
+	dir := t.TempDir()
+	service.Runtime.Library = store.NewLibrary(dir)
+	book := &model.Book{Site: "esjzone", ID: "001", Chapters: []model.Chapter{
+		{ID: "c1", Title: "same", URL: "/1", Content: "text", Order: 1, Downloaded: true},
+		{ID: "c2", Title: "same", URL: "/2", Content: " ", Order: 2},
+	}}
+	if err := service.Runtime.Library.SaveBookStage(book.Site, "raw", book); err != nil {
+		t.Fatal(err)
+	}
+	router := newRouter(service)
+	get := func(path string, status int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, RoutePrefix+"/api/"+path+"&site=esjzone&book_id=001&local=1", nil)
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		if resp.Code != status {
+			t.Fatalf("%s: got %d, want %d: %s", path, resp.Code, status, resp.Body)
+		}
+		return resp.Body.Bytes()
+	}
+	for suffix, content := range map[string]string{"": "text", "&catalog_only=1": ""} {
+		var result bookDetailResponse
+		if err := json.Unmarshal(get("books/detail?chapter_page_size=1"+suffix, 200), &result); err != nil {
+			t.Fatal(err)
+		}
+		want := book.Chapters[0]
+		want.Content = content
+		if result.ChapterPage.Total != 2 || !result.ChapterPage.HasNext || !reflect.DeepEqual(result.Book.Chapters, []model.Chapter{want}) {
+			t.Fatalf("unexpected local page for %q: %+v", suffix, result)
+		}
+	}
+	get("chapter-content?chapter_id=c1", 200)
+	// A missing body must not return another chapter with the same title.
+	get("chapter-content?chapter_id=c2&title=same&url=/2", 404)
+	if err := os.WriteFile(filepath.Join(dir, "esjzone", "001", "chapters.raw.sqlite"), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	get("chapter-content?chapter_id=c1", 500)
 }
 
 func TestChapterContentEndpointCachesAndDeduplicatesConcurrentRequests(t *testing.T) {

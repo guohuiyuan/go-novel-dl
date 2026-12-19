@@ -3133,6 +3133,7 @@ html[data-app-theme="night"] .source-option-shell:nth-child(4n+4) .source-option
   box-shadow: var(--shadow-modal);
 }
 .reader-catalog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.reader-catalog-head strong { margin-right: auto; }
 .reader-catalog-list { overflow: auto; display: grid; gap: 7px; padding-right: 4px; }
 .reader-catalog-item {
   min-height: 40px;

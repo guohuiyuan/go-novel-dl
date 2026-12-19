@@ -2893,7 +2893,10 @@ async function fetchBookDetail(variant, chapterPage = 1, chapterPageSize = norma
   url.searchParams.set("book_id", variant.book_id);
   url.searchParams.set("chapter_page", String(chapterPage));
   url.searchParams.set("chapter_page_size", String(chapterPageSize));
-  if (options.local || variant.local) url.searchParams.set("local", "1");
+  if (options.local || variant.local) {
+    url.searchParams.set("local", "1");
+    url.searchParams.set("catalog_only", "1");
+  }
   const payload = await fetchJSONWithTimeout(
     url.toString(),
     {},
@@ -3275,6 +3278,7 @@ async function openReaderFromDetail(result, variant, clickedChapter, chapterInde
   const detailTitle = displayDetailTitle(result, activeVariant, result && result.primary);
   const detailBook = (result && result.primary) || activeVariant || {};
   setupReaderTracker(activeVariant.site, activeVariant.book_id, detailTitle, {
+    localOnly: Boolean(activeVariant.local),
     author: displayDetailAuthor(result, activeVariant, detailBook),
     coverURL: (detailBook.cover_url) || (result && result.cover_url) || "",
     description: (detailBook.description) || (result && result.description) || "",
@@ -3485,6 +3489,7 @@ function canApplyDetailFallback(result, variant, chapterPage, chapterPageSize) {
 const readerOverlay = document.getElementById("readerOverlay");
 const readerDetailButton = document.getElementById("readerDetailButton");
 const readerCatalogButton = document.getElementById("readerCatalogButton");
+const readerCatalogOrderButton = document.getElementById("readerCatalogOrderButton");
 const readerCatalogCloseButton = document.getElementById("readerCatalogCloseButton");
 const readerCatalogPanel = document.getElementById("readerCatalogPanel");
 const readerCatalogList = document.getElementById("readerCatalogList");
@@ -3536,6 +3541,7 @@ const READER_TRANSITION_EXIT_MS = 360;
 const readerState = {
   chapters: [],
   currentIndex: 0,
+  catalogDescending: false,
   transitioning: false,
   token: 0,
   pending: new Map(),
@@ -3931,6 +3937,7 @@ function openReader(chapters, index, options = {}) {
     showToast("阅读器加载失败", "页面资源版本不一致，请刷新页面后重试。", "error");
     return;
   }
+  if (readerCatalogList) readerCatalogList.replaceChildren();
   readerState.chapters = chapters;
   readerState.currentIndex = index;
   readerState.transitioning = false;
@@ -3991,14 +3998,18 @@ async function renderReaderWindow(centerIndex, options = {}) {
   }
 
   let content = "";
-  let loadError = "";
+  let loadError = null;
   try {
     content = await fetchChapterContentForReader(ch, centerIndex);
   } catch (error) {
-    loadError = error && error.message ? error.message : "加载失败";
+    loadError = error || new Error("加载失败");
   }
   if (token !== readerState.token || readerOverlay.hidden) return false;
-  if (loadError && options.failOnError) throw new Error(loadError);
+  if (loadError && options.failOnError) throw loadError;
+
+  // Commit progress only after fetching the target. Timers and close events
+  // must still see the previous position while a jump is pending.
+  if (centerIndex !== readerState.currentIndex) updateReaderTitle(centerIndex);
 
   readerContent.innerHTML = "";
   const divider = document.createElement("div");
@@ -4010,7 +4021,10 @@ async function renderReaderWindow(centerIndex, options = {}) {
   block.dataset.chapterIndex = centerIndex;
   readerContent.append(divider, block);
   if (loadError) {
-    block.innerHTML = `<div class="reader-error">加载失败：${loadError}</div>`;
+    const notice = document.createElement("div");
+    notice.className = "reader-error";
+    notice.textContent = readerChapterError(loadError, ch) || "章节加载失败，请稍后重试。";
+    block.appendChild(notice);
     setReaderImageMode(false);
   } else {
     renderChapterBlock(block, content, ch);
@@ -4232,6 +4246,7 @@ function closeReader() {
   if (readerPageMeter) readerPageMeter.hidden = true;
   readerState.transitioning = false;
   readerState.token += 1;
+  if (readerCatalogList) readerCatalogList.replaceChildren();
   readerState.pending.clear();
   readerState.prefetched.clear();
   readerState.prefetchBlockedUntil.clear();
@@ -4279,7 +4294,8 @@ function showReaderCatalog() {
   setReaderControlsVisible(true, { autoHideMs: 0 });
   readerCatalogPanel.hidden = false;
   readerCatalogButton.setAttribute("aria-expanded", "true");
-  renderReaderCatalog();
+  if (readerCatalogList.childElementCount) renderReaderCatalogActive(readerState.currentIndex);
+  else renderReaderCatalog();
 }
 
 function hideReaderCatalog() {
@@ -4343,13 +4359,17 @@ function handleReaderBodyClick(event) {
   setReaderControlsVisible(!readerControlsVisible());
 }
 
-function renderReaderCatalog() {
+function renderReaderCatalog(centerActive = true) {
   if (!readerCatalogList) return;
-  readerCatalogList.innerHTML = "";
-  readerState.chapters.forEach((chapter, index) => {
+  const { chapters, catalogDescending } = readerState;
+  const items = document.createDocumentFragment();
+  for (let pos = 0; pos < chapters.length; pos++) {
+    const index = catalogDescending ? chapters.length - 1 - pos : pos;
+    const chapter = chapters[index];
     const button = document.createElement("button");
     button.type = "button";
     button.className = "reader-catalog-item";
+    button.dataset.chapterIndex = index;
     if (index === readerState.currentIndex) {
       button.classList.add("is-active");
       button.setAttribute("aria-current", "true");
@@ -4360,27 +4380,35 @@ function renderReaderCatalog() {
       button.textContent += "（付费）";
       button.title = "付费章节，需要登录账号具备相应的购买或会员权限";
     }
-    button.addEventListener("click", () => jumpReaderToChapter(index));
-    readerCatalogList.appendChild(button);
-  });
-  centerReaderCatalogActive(readerState.currentIndex);
+    items.appendChild(button);
+  }
+  readerCatalogList.replaceChildren(items);
+  if (centerActive) centerReaderCatalogActive();
+  else readerCatalogList.scrollTop = 0;
+}
+
+function readerCatalogItem(index) {
+  return readerCatalogList.querySelector('[data-chapter-index="' + index + '"]');
 }
 
 function renderReaderCatalogActive(index) {
   if (!readerCatalogList || !readerCatalogPanel || readerCatalogPanel.hidden) return;
-  const nodes = readerCatalogList.querySelectorAll(".reader-catalog-item");
-  nodes.forEach((node, idx) => {
-    const active = idx === index;
-    node.classList.toggle("is-active", active);
-    if (active) node.setAttribute("aria-current", "true");
-    else node.removeAttribute("aria-current");
-  });
+  const previous = readerCatalogList.querySelector(".is-active");
+  if (previous) {
+    previous.classList.remove("is-active");
+    previous.removeAttribute("aria-current");
+  }
+  const button = readerCatalogItem(index);
+  if (button) {
+    button.classList.add("is-active");
+    button.setAttribute("aria-current", "true");
+  }
   centerReaderCatalogActive(index);
 }
 
 function centerReaderCatalogActive(index = readerState.currentIndex) {
   if (!readerCatalogList || !readerCatalogPanel || readerCatalogPanel.hidden) return;
-  const active = readerCatalogList.querySelectorAll(".reader-catalog-item")[index];
+  const active = readerCatalogItem(index);
   if (!active) return;
   const scrollActiveIntoView = () => {
     if (!active.isConnected || readerCatalogPanel.hidden) return;
@@ -4437,7 +4465,6 @@ async function transitionReaderChapter(direction, options = {}) {
   const enteringClass = step > 0 ? "is-reader-entering-next" : "is-reader-entering-previous";
   const targetCached = isReaderChapterCached(targetIndex);
 
-  updateReaderTitle(targetIndex);
   setReaderScrollLocked(true);
   showReaderTransition(step, targetIndex, targetCached, { viaCatalog });
   readerPageViewport.classList.add(leavingClass);
@@ -4463,9 +4490,9 @@ async function transitionReaderChapter(direction, options = {}) {
       setReaderPagePosition(previousPage, { animate: false });
       showToast(
         viaCatalog ? "章节跳转失败" : (step > 0 ? "下一章加载失败" : "上一章加载失败"),
-        viaCatalog
+        readerChapterError(error, readerState.chapters[targetIndex]) || (viaCatalog
           ? "章节请求暂时失败，已保留当前阅读位置，请再次选择章节。"
-          : "章节请求暂时失败，已保留当前阅读位置，请再次翻页重试。",
+          : "章节请求暂时失败，已保留当前阅读位置，请再次翻页重试。"),
         "warning",
         { durationMs: 5200 },
       );
@@ -4652,8 +4679,7 @@ async function fetchChapterContentForReader(ch, index) {
   if (cached !== null) return cached;
   const pending = readerState.pending.get(key);
   if (pending) return pending;
-  const variant = appState.activeDetailVariant || (appState.detailResult && appState.detailResult.primary) || {};
-  const site = variant.site || ""; const bookID = variant.book_id || "";
+  const { site, bookID } = appState.reader;
   if (!site || !bookID) throw new Error("缺少站点信息");
   const task = fetchChapterContentTextWithRetry(site, bookID, ch)
     .then((content) => {
@@ -4794,12 +4820,25 @@ function isReaderChapterCached(index) {
   return typeof content === "string" && Boolean(content.trim());
 }
 
-async function fetchChapterContentText(site, bookID, ch) {
+function readerChapterError(error, chapter) {
+  if (error.timedOut || error.status === 504) return "章节请求超时，请稍后重试。";
+  if (appState.reader.localOnly) {
+    if (error.status === 404 || error.empty) return "本地没有该章正文，请重新下载后再试。";
+    if (error.status >= 500) return "本地书库读取失败，请检查文件是否可用。";
+  }
+  if (error.status === 429) return "请求过于频繁，请稍后重试。";
+  if (chapter.locked || error.status === 401 || error.status === 403) return "该章访问受限，请检查登录状态和阅读权限。";
+  if (error.empty) return "书源返回的章节内容为空，请稍后重试或切换书源。";
+  if (error.status) return "章节请求失败（HTTP " + error.status + "），请稍后重试。";
+  return "";
+}
+
+async function fetchChapterContentText(site, bookID, ch, localOnly) {
   const url = new URL(`${window.location.origin}${root}/api/chapter-content`);
   url.searchParams.set("site", site); url.searchParams.set("book_id", bookID);
   url.searchParams.set("chapter_id", ch.id || ""); url.searchParams.set("title", ch.title || "");
   url.searchParams.set("url", ch.url || "");
-  if (appState.reader && appState.reader.localOnly) url.searchParams.set("local", "1");
+  if (localOnly) url.searchParams.set("local", "1");
   const data = await fetchJSONWithTimeout(
     url.toString(),
     {},
@@ -4809,17 +4848,19 @@ async function fetchChapterContentText(site, bookID, ch) {
   const content = (data.chapter && data.chapter.content) || "";
   if (!content.trim()) {
     const error = new Error("章节内容为空");
-    error.retryable = true;
+    error.empty = true;
+    error.retryable = !localOnly;
     throw error;
   }
   return content;
 }
 
 async function fetchChapterContentTextWithRetry(site, bookID, ch) {
+  const { localOnly } = appState.reader;
   let lastError = null;
   for (let attempt = 0; attempt < READER_CHAPTER_FETCH_ATTEMPTS; attempt += 1) {
     try {
-      return await fetchChapterContentText(site, bookID, ch);
+      return await fetchChapterContentText(site, bookID, ch, localOnly);
     } catch (error) {
       lastError = error;
       if (
@@ -4919,15 +4960,22 @@ function shouldWarmupDetail(site) {
 }
 
 function chapterReaderPendingKey(ch, index) {
-  const variant = appState.activeDetailVariant || (appState.detailResult && appState.detailResult.primary) || {};
-  const site = (variant && variant.site) || "";
-  const bookID = (variant && variant.book_id) || "";
-  const sourceMode = appState.reader && appState.reader.localOnly ? "local" : "remote";
+  const { site, bookID } = appState.reader;
+  const sourceMode = appState.reader.localOnly ? "local" : "remote";
   return `${site}::${bookID}::${sourceMode}::${ch.id || ch.url || `${index}:${ch.title || ""}`}`;
 }
 
 if (readerDetailButton) readerDetailButton.addEventListener("click", openReaderDetail);
 if (readerCatalogButton) readerCatalogButton.addEventListener("click", toggleReaderCatalog);
+if (readerCatalogList) readerCatalogList.addEventListener("click", (event) => {
+  const button = event.target.closest(".reader-catalog-item");
+  if (button) jumpReaderToChapter(Number(button.dataset.chapterIndex));
+});
+if (readerCatalogOrderButton) readerCatalogOrderButton.addEventListener("click", () => {
+  readerState.catalogDescending = !readerState.catalogDescending;
+  readerCatalogOrderButton.textContent = readerState.catalogDescending ? "正序" : "倒序";
+  renderReaderCatalog(false);
+});
 if (readerCatalogCloseButton) readerCatalogCloseButton.addEventListener("click", hideReaderCatalog);
 readerBody.addEventListener("click", handleReaderBodyClick);
 if (readerTopbar) {

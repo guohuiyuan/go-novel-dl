@@ -175,17 +175,23 @@ func (l *Library) BookCached(site, bookID string) (bool, error) {
 }
 
 func (l *Library) LoadBook(site, bookID, stage string) (*model.Book, string, error) {
-	book, stage, _, err := l.loadBook(site, bookID, stage, 1, 0)
+	book, stage, _, err := l.loadBook(site, bookID, stage, 1, 0, false)
 	return book, stage, err
 }
 
 // LoadBookPage reads just the requested page of the latest stage.
 func (l *Library) LoadBookPage(site, bookID string, page, size int) (*model.Book, int, error) {
-	book, _, total, err := l.loadBook(site, bookID, "", page, size)
+	book, _, total, err := l.loadBook(site, bookID, "", page, size, false)
 	return book, total, err
 }
 
-func (l *Library) loadBook(site, bookID, stage string, page, size int) (*model.Book, string, int, error) {
+// LoadCatalogPage returns the same ordering and metadata without loading chapter bodies.
+func (l *Library) LoadCatalogPage(site, bookID string, page, size int) (*model.Book, int, error) {
+	book, _, total, err := l.loadBook(site, bookID, "", page, size, true)
+	return book, total, err
+}
+
+func (l *Library) loadBook(site, bookID, stage string, page, size int, catalogOnly bool) (*model.Book, string, int, error) {
 	lock := l.bookLock(site, bookID)
 	lock.RLock()
 	defer lock.RUnlock()
@@ -220,6 +226,9 @@ func (l *Library) loadBook(site, bookID, stage string, page, size int) (*model.B
 	// Sort row IDs first. Legacy files have no order-only index, so a
 	// straight ORDER BY ... LIMIT would sort every chapter body as well.
 	query := selectChapter
+	if catalogOnly {
+		query = "SELECT chapter_id,title,'' AS content,url,volume,order_index,downloaded FROM chapters"
+	}
 	var args []any
 	if limit < total {
 		query += " WHERE id IN (SELECT id FROM chapters ORDER BY order_index,id LIMIT ? OFFSET ?)"
@@ -259,8 +268,11 @@ func (l *Library) LookupChapter(site, bookID string, q model.Chapter) (model.Cha
 	keys := []struct{ column, value string }{
 		{"chapter_id", q.ID}, {"url", q.URL}, {"title", q.Title},
 	}
+	// When the exact chapter exists but has no body, a repeated title
+	// (e.g. in another volume) must not silently supply the wrong text.
+	matchedIdentity := false
 	for _, key := range keys {
-		if key.value == "" {
+		if key.value == "" || (matchedIdentity && key.column == "title") {
 			continue
 		}
 		rows, err := db.Query(selectChapter+" WHERE "+key.column+" = ? ORDER BY order_index,id", key.value)
@@ -268,6 +280,7 @@ func (l *Library) LookupChapter(site, bookID string, q model.Chapter) (model.Cha
 			return model.Chapter{}, err
 		}
 		for rows.Next() {
+			matchedIdentity = true
 			ch, err := scanChapter(rows)
 			if err != nil || strings.TrimSpace(ch.Content) != "" {
 				rows.Close()
