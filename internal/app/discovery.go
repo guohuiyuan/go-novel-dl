@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/guohuiyuan/go-novel-dl/internal/model"
 	"github.com/guohuiyuan/go-novel-dl/internal/site"
@@ -116,7 +116,7 @@ func (r *Runtime) HybridSearch(ctx context.Context, keyword string, opts HybridS
 		return HybridSearchResponse{}, fmt.Errorf("运行时尚未初始化")
 	}
 
-	sites := normalizeSiteKeys(opts.Sites)
+	sites := NormalizeSiteKeys(opts.Sites)
 	if len(sites) == 0 {
 		sites = r.Registry.DefaultSearchKeys()
 	}
@@ -135,11 +135,8 @@ func (r *Runtime) HybridSearch(ctx context.Context, keyword string, opts HybridS
 
 	siteResults := make(chan siteSearchResponse, len(sites))
 	tagSearchUsed := false
-	var wg sync.WaitGroup
 	for _, siteKey := range sites {
-		wg.Add(1)
-		go func(siteKey string) {
-			defer wg.Done()
+		go func() {
 
 			resolved := r.Config.ResolveSiteConfig(siteKey)
 			client, err := r.Registry.Build(siteKey, resolved)
@@ -189,16 +186,24 @@ func (r *Runtime) HybridSearch(ctx context.Context, keyword string, opts HybridS
 				items = filterSearchResultsByKeyword(items, normalizeSearchKeywordLocale(keyword, resolved.General.LocaleStyle))
 			}
 			siteResults <- siteSearchResponse{siteKey: siteKey, items: items, tagSearch: usedTagSearch}
-		}(siteKey)
+		}()
 	}
 
-	rawResults := make([]model.SearchResult, 0, len(sites)*perSiteLimit)
+	// Fold each source into the groups once. No allocations are sized by a
+	// caller-provided result limit and the final ranking runs only once.
+	groups := make(map[string]*hybridSearchGroup)
+	siteRank := make(map[string]int)
+	for i, key := range r.Registry.DefaultSearchKeys() {
+		siteRank[key] = i
+	}
+	query := normalizeSearchText(keyword)
 	warnings := make([]SearchWarning, 0)
 	completed := 0
 	// 收集到足够结果后，不再立刻取消其余渠道：先给一个宽限期，
 	// 让响应稍慢但相关度更高的渠道（如刺猬猫）有机会把精确匹配补进来，
 	// 避免快渠道（返回大量泛匹配）抢先填满配额导致目标书丢失。
 	var graceCh <-chan time.Time
+collect:
 	for completed < len(sites) {
 		select {
 		case result := <-siteResults:
@@ -211,28 +216,19 @@ func (r *Runtime) HybridSearch(ctx context.Context, keyword string, opts HybridS
 				})
 				continue
 			}
-			rawResults = append(rawResults, result.items...)
-			if graceCh == nil && opts.OverallLimit > 0 && len(rawResults) >= opts.OverallLimit {
-				aggregated := groupHybridSearchResults(rawResults, keyword, r.Registry.DefaultSearchKeys(), opts.OverallLimit)
-				if len(aggregated) >= opts.OverallLimit {
-					graceCh = time.After(hybridSearchGracePeriod)
-				}
+			addSearchResults(groups, result.items, query, siteRank)
+			if graceCh == nil && opts.OverallLimit > 0 && len(groups) >= opts.OverallLimit && completed < len(sites) {
+				graceCh = time.After(hybridSearchGracePeriod)
 			}
 		case <-graceCh:
-			cancelSearches()
-			aggregated := groupHybridSearchResults(rawResults, keyword, r.Registry.DefaultSearchKeys(), opts.OverallLimit)
-			return newHybridSearchResponse(keyword, sites, aggregated, warnings, tagSearchUsed), nil
+			break collect
 		case <-ctx.Done():
-			cancelSearches()
-			aggregated := groupHybridSearchResults(rawResults, keyword, r.Registry.DefaultSearchKeys(), opts.OverallLimit)
-			return newHybridSearchResponse(keyword, sites, aggregated, warnings, tagSearchUsed), nil
+			break collect
 		}
 	}
-
-	wg.Wait()
 	cancelSearches()
-	aggregated := groupHybridSearchResults(rawResults, keyword, r.Registry.DefaultSearchKeys(), opts.OverallLimit)
-	return newHybridSearchResponse(keyword, sites, aggregated, warnings, tagSearchUsed), nil
+	results := rankSearchResults(groups, siteRank, opts.OverallLimit)
+	return newHybridSearchResponse(keyword, sites, results, warnings, tagSearchUsed), nil
 }
 
 func newHybridSearchResponse(keyword string, sites []string, results []HybridSearchResult, warnings []SearchWarning, tagSearch bool) HybridSearchResponse {
@@ -269,23 +265,16 @@ func defaultHybridSearchPerSiteTimeout(siteKey string, multiSite bool) time.Dura
 	}
 }
 
-func groupHybridSearchResults(items []model.SearchResult, keyword string, defaultSiteOrder []string, limit int) []HybridSearchResult {
-	if len(items) == 0 {
-		return nil
-	}
-
-	siteRank := make(map[string]int, len(defaultSiteOrder))
-	for idx, siteKey := range defaultSiteOrder {
-		siteRank[siteKey] = idx
-	}
-
-	groups := make(map[string]*hybridSearchGroup, len(items))
+func addSearchResults(groups map[string]*hybridSearchGroup, items []model.SearchResult, query string, siteRank map[string]int) {
 	for _, item := range items {
-		key := hybridSearchGroupKey(item)
+		title, author := normalizeSearchText(item.Title), normalizeSearchText(item.Author)
+		key := title
+		if author != "" {
+			key += "|" + author
+		}
 		if key == "" {
 			key = item.Site + "|" + item.BookID
 		}
-
 		group := groups[key]
 		if group == nil {
 			group = &hybridSearchGroup{key: key}
@@ -296,8 +285,7 @@ func groupHybridSearchResults(items []model.SearchResult, keyword string, defaul
 		}
 
 		group.variants = append(group.variants, item)
-		score := searchResultScore(item, keyword, siteRank)
-		relevance := keywordRelevance(item, keyword)
+		score, relevance := searchScores(item, query, title, author, siteRank)
 		if relevance > group.bestRelevance {
 			group.bestRelevance = relevance
 		}
@@ -306,7 +294,12 @@ func groupHybridSearchResults(items []model.SearchResult, keyword string, defaul
 			group.bestScore = score
 		}
 	}
+}
 
+func rankSearchResults(groups map[string]*hybridSearchGroup, siteRank map[string]int, limit int) []HybridSearchResult {
+	if len(groups) == 0 {
+		return nil
+	}
 	results := make([]HybridSearchResult, 0, len(groups))
 	for _, group := range groups {
 		sort.SliceStable(group.variants, func(i, j int) bool {
@@ -329,7 +322,7 @@ func groupHybridSearchResults(items []model.SearchResult, keyword string, defaul
 			LatestChapter: bestLatestChapter(primary, group.variants),
 			PreferredSite: primary.Site,
 			Primary:       primary,
-			Variants:      append([]model.SearchResult(nil), group.variants...),
+			Variants:      group.variants,
 			SourceCount:   len(group.variants),
 			Score:         score,
 			Relevance:     group.bestRelevance,
@@ -362,7 +355,8 @@ func groupHybridSearchResults(items []model.SearchResult, keyword string, defaul
 	return results
 }
 
-func normalizeSiteKeys(items []string) []string {
+// NormalizeSiteKeys trims and deduplicates site keys in request order.
+func NormalizeSiteKeys(items []string) []string {
 	if len(items) == 0 {
 		return nil
 	}
@@ -381,19 +375,6 @@ func normalizeSiteKeys(items []string) []string {
 		keys = append(keys, item)
 	}
 	return keys
-}
-
-func hybridSearchGroupKey(item model.SearchResult) string {
-	title := normalizeSearchText(item.Title)
-	author := normalizeSearchText(item.Author)
-	switch {
-	case title == "" && author == "":
-		return ""
-	case author == "":
-		return title
-	default:
-		return title + "|" + author
-	}
 }
 
 func hasVariant(items []model.SearchResult, candidate model.SearchResult) bool {
@@ -421,17 +402,11 @@ func shouldPreferCandidate(candidate model.SearchResult, candidateScore float64,
 	return candidate.BookID < current.BookID
 }
 
-func searchResultScore(item model.SearchResult, keyword string, siteRank map[string]int) float64 {
-	keywordNorm := normalizeSearchText(keyword)
-	titleNorm := normalizeSearchText(item.Title)
-	authorNorm := normalizeSearchText(item.Author)
-
-	score := similarityScore(keywordNorm, titleNorm) * 0.8
-	if authorNorm != "" {
-		score += similarityScore(keywordNorm, authorNorm) * 0.15
-		if strings.Contains(keywordNorm, authorNorm) {
-			score += 0.1
-		}
+func searchScores(item model.SearchResult, query, title, author string, siteRank map[string]int) (float64, float64) {
+	titleMatch, authorMatch := similarityScore(query, title), similarityScore(query, author)
+	score := titleMatch*0.8 + authorMatch*0.15
+	if author != "" && strings.Contains(query, author) {
+		score += 0.1
 	}
 	if item.Description != "" {
 		score += 0.03
@@ -443,38 +418,13 @@ func searchResultScore(item model.SearchResult, keyword string, siteRank map[str
 		score += 0.02
 	}
 	score += preferredSiteBonus(item.Site, siteRank)
-	return score
-}
-
-// keywordRelevance 衡量单条结果与搜索词的紧密程度，取值 [0,1]，
-// 与来源站点偏好、是否有封面/简介等无关，纯粹看书名/作者和关键字的匹配度。
-// 这是排序的首要依据：完全相同 > 标题包含关键字 > 模糊相近 > 仅作者匹配。
-func keywordRelevance(item model.SearchResult, keyword string) float64 {
-	keywordNorm := normalizeSearchText(keyword)
-	if keywordNorm == "" {
-		return 0
+	// Relevance excludes site preferences and rewards full substrings.
+	relevance := max(titleMatch, authorMatch*0.6)
+	if query != "" && strings.Contains(title, query) {
+		coverage := float64(utf8.RuneCountInString(query)) / float64(utf8.RuneCountInString(title))
+		relevance = max(relevance, 0.9+coverage*0.1)
 	}
-	titleNorm := normalizeSearchText(item.Title)
-	authorNorm := normalizeSearchText(item.Author)
-
-	best := similarityScore(keywordNorm, titleNorm)
-
-	// 标题里完整出现关键字（子串）时给一个高保底分，确保“包含即更相关”，
-	// 不会被一个长度相近但内容不同的标题用编辑距离反超。
-	if titleNorm != "" && strings.Contains(titleNorm, keywordNorm) {
-		coverage := float64(len([]rune(keywordNorm))) / float64(len([]rune(titleNorm)))
-		if contained := 0.9 + coverage*0.1; contained > best {
-			best = contained
-		}
-	}
-
-	// 作者匹配权重低于标题，只在标题相关度不足时小幅托底。
-	if authorNorm != "" {
-		if authorMatch := similarityScore(keywordNorm, authorNorm) * 0.6; authorMatch > best {
-			best = authorMatch
-		}
-	}
-	return best
+	return score, relevance
 }
 
 func relevanceEqual(a, b float64) bool {
@@ -557,78 +507,31 @@ func similarityScore(a, b string) float64 {
 	case a == b:
 		return 1
 	case strings.Contains(a, b) || strings.Contains(b, a):
-		shorter := len([]rune(a))
-		longer := len([]rune(b))
-		if longer < shorter {
-			shorter, longer = longer, shorter
-		}
-		if longer == 0 {
-			return 0
-		}
-		return 0.75 + float64(shorter)/float64(longer)*0.2
-	default:
+		x, y := utf8.RuneCountInString(a), utf8.RuneCountInString(b)
+		return 0.75 + float64(min(x, y))/float64(max(x, y))*0.2
 	}
-
-	maxLen := len([]rune(a))
-	if other := len([]rune(b)); other > maxLen {
-		maxLen = other
+	left, right := []rune(a), []rune(b)
+	if len(left) < len(right) {
+		left, right = right, left
 	}
-	if maxLen == 0 {
-		return 0
+	// Store one row on the shorter axis. diagonal holds the previous
+	// row's value before it is overwritten.
+	row := make([]int, len(right)+1)
+	for j := range row {
+		row[j] = j
 	}
-
-	distance := levenshteinDistance(a, b)
-	if distance >= maxLen {
-		return 0
-	}
-	return 1 - float64(distance)/float64(maxLen)
-}
-
-func levenshteinDistance(a, b string) int {
-	left := []rune(a)
-	right := []rune(b)
-	if len(left) == 0 {
-		return len(right)
-	}
-	if len(right) == 0 {
-		return len(left)
-	}
-
-	prev := make([]int, len(right)+1)
-	curr := make([]int, len(right)+1)
-	for j := 0; j <= len(right); j++ {
-		prev[j] = j
-	}
-
-	for i := 1; i <= len(left); i++ {
-		curr[0] = i
-		for j := 1; j <= len(right); j++ {
-			cost := 0
-			if left[i-1] != right[j-1] {
-				cost = 1
+	for i, x := range left {
+		diagonal := row[0]
+		row[0] = i + 1
+		for j, y := range right {
+			cost := diagonal
+			if x != y {
+				cost++
 			}
-			curr[j] = minInt(
-				prev[j]+1,
-				curr[j-1]+1,
-				prev[j-1]+cost,
-			)
-		}
-		prev, curr = curr, prev
-	}
-	return prev[len(right)]
-}
-
-func minInt(values ...int) int {
-	if len(values) == 0 {
-		return 0
-	}
-	best := values[0]
-	for _, value := range values[1:] {
-		if value < best {
-			best = value
+			diagonal, row[j+1] = row[j+1], min(row[j]+1, row[j+1]+1, cost)
 		}
 	}
-	return best
+	return 1 - float64(row[len(right)])/float64(len(left))
 }
 
 func firstNonEmpty(values ...string) string {

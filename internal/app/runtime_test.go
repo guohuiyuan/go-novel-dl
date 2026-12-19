@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/guohuiyuan/go-novel-dl/internal/config"
@@ -274,5 +276,39 @@ func TestPruneLockedEmptyChapters(t *testing.T) {
 	allLocked := []model.Chapter{{ID: "1", Locked: true}, {ID: "2", Locked: true}}
 	if got, removed := pruneLockedEmptyChapters(allLocked); removed != 0 || len(got) != 2 {
 		t.Fatalf("all-locked catalog should be left untouched, got %+v removed=%d", got, removed)
+	}
+}
+
+type cancelSite struct {
+	fakeDownloadSite
+	calls  atomic.Int32
+	cancel context.CancelFunc
+}
+
+func (s *cancelSite) DownloadPlan(ctx context.Context, ref model.BookRef) (*model.Book, error) {
+	return &model.Book{ID: ref.BookID, Chapters: make([]model.Chapter, 500)}, nil
+}
+func (s *cancelSite) FetchChapter(ctx context.Context, id string, ch model.Chapter) (model.Chapter, error) {
+	s.calls.Add(1)
+	s.cancel()
+	ch.Content = "partial"
+	return ch, nil
+}
+
+func TestCancelDownloadStopsWorkBeforeSaving(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.General.RawDataDir = t.TempDir()
+	cfg.General.Workers = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := &cancelSite{cancel: cancel}
+	rt := NewRuntime(&cfg, ui.NewConsole(strings.NewReader(""), io.Discard, io.Discard))
+	rt.Registry.Register("fake", func(config.ResolvedSiteConfig) site.Site { return source })
+	_, err := rt.Download(ctx, "fake", []model.BookRef{{BookID: "1"}}, nil, true)
+	if !errors.Is(err, context.Canceled) || source.calls.Load() != 1 {
+		t.Fatalf("calls %d, error %v", source.calls.Load(), err)
+	}
+	if ok, err := rt.Library.BookCached("fake", "1"); ok || err != nil {
+		t.Fatal("partial book saved", err)
 	}
 }

@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/guohuiyuan/go-novel-dl/internal/config"
 	"github.com/guohuiyuan/go-novel-dl/internal/exporter"
@@ -103,14 +106,14 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 
 	results := make([]DownloadResult, 0, len(books))
 	for _, ref := range books {
-		var existing *store.BookState
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		var existing *model.Book
 		if shouldReuseChapterCache(resolved.General) {
-			existing, err = r.Library.LoadBookState(siteKey, ref.BookID, "raw")
+			existing, _, err = r.Library.LoadBook(siteKey, ref.BookID, "raw")
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return results, err
-			}
-			if err != nil && errors.Is(err, os.ErrNotExist) {
-				existing = nil
 			}
 		}
 
@@ -118,8 +121,11 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 		if err != nil {
 			return results, err
 		}
+		if book == nil {
+			return results, fmt.Errorf("渠道 %s 返回空书籍", siteKey)
+		}
 		if existing != nil {
-			mergeExistingChapters(siteKey, book, existing.Book)
+			mergeExistingChapters(siteKey, book, existing)
 		}
 		book = textconv.NormalizeBookLocale(book, resolved.General.LocaleStyle)
 		r.Progress.OnBookStart(siteKey, ref.BookID, book.Title, len(book.Chapters))
@@ -130,16 +136,13 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 		if workerCount <= 0 {
 			workerCount = 4
 		}
-		if workerCount > 24 {
-			workerCount = 24
-		}
 
 		// 付费/受限章节只在拿到了购买权限（Cookie 或显式 fetch_inaccessible）时才尝试，
 		// 否则服务端只会返回试读片段，写进下载结果反而污染正文。
 		includeLocked := resolved.General.FetchInaccessible || strings.TrimSpace(resolved.Cookie) != ""
 		pending := make([]int, 0, len(book.Chapters))
 		for idx, chapter := range book.Chapters {
-			if chapter.Downloaded && chapter.Content != "" {
+			if chapter.Downloaded && strings.TrimSpace(chapter.Content) != "" {
 				processedChapters++
 				succeeded++
 				r.Progress.OnBookProgress(processedChapters, len(book.Chapters), chapter.Title)
@@ -155,60 +158,53 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 		}
 
 		if len(pending) > 0 {
-			jobs := make(chan int, len(pending))
 			var wg sync.WaitGroup
+			var next atomic.Int64
 			var mu sync.Mutex
 			failedChapters := 0
-
-			for i := 0; i < workerCount; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for idx := range jobs {
+			for range min(workerCount, 24, len(pending)) {
+				wg.Go(func() {
+					for ctx.Err() == nil {
+						n := int(next.Add(1)) - 1
+						if n >= len(pending) {
+							return
+						}
+						idx := pending[n]
 						chapter := book.Chapters[idx]
 						loaded, fetchErr := client.FetchChapter(ctx, ref.BookID, chapter)
-
+						label := chapter.Title
+						switch {
+						case fetchErr != nil:
+							label = "[失败] " + label
+						case loaded.Locked:
+							fetchErr = errors.New("付费章节只返回试读片段，未写入正文")
+							label = "[试读] " + label
+						case strings.TrimSpace(loaded.Content) == "":
+							fetchErr = errors.New("内容为空")
+							label = "[空内容] " + label
+						default:
+							loaded = textconv.NormalizeChapterLocale(loaded, resolved.General.LocaleStyle)
+							loaded.Downloaded = true
+							book.Chapters[idx] = loaded
+							label = loaded.Title
+						}
 						mu.Lock()
 						if fetchErr != nil {
+							failedChapters++
 							r.Console.Warnf("跳过章节 %s: %v", chapter.Title, fetchErr)
-							failedChapters++
-							processedChapters++
-							r.Progress.OnBookProgress(processedChapters, len(book.Chapters), "[失败] "+chapter.Title)
-							mu.Unlock()
-							continue
+						} else {
+							succeeded++
 						}
-						if loaded.Locked {
-							r.Console.Warnf("跳过付费章节 %s: 只返回试读片段，未写入正文", chapter.Title)
-							failedChapters++
-							processedChapters++
-							r.Progress.OnBookProgress(processedChapters, len(book.Chapters), "[试读] "+chapter.Title)
-							mu.Unlock()
-							continue
-						}
-						if strings.TrimSpace(loaded.Content) == "" {
-							r.Console.Warnf("章节 %s 内容为空，已跳过", chapter.Title)
-							failedChapters++
-							processedChapters++
-							r.Progress.OnBookProgress(processedChapters, len(book.Chapters), "[空内容] "+chapter.Title)
-							mu.Unlock()
-							continue
-						}
-						loaded = normalizeChapterLocale(loaded, resolved.General.LocaleStyle)
-						book.Chapters[idx] = loaded
 						processedChapters++
-						succeeded++
-						r.Progress.OnBookProgress(processedChapters, len(book.Chapters), loaded.Title)
+						r.Progress.OnBookProgress(processedChapters, len(book.Chapters), label)
 						mu.Unlock()
 					}
-				}()
+				})
 			}
-
-			for _, idx := range pending {
-				jobs <- idx
-			}
-			close(jobs)
 			wg.Wait()
-
+			if err := ctx.Err(); err != nil {
+				return results, err
+			}
 			if failedChapters == len(pending) {
 				return results, fmt.Errorf("渠道 %s 的章节抓取全部失败或为空，请检查登录状态/Cookie/章节可见性", siteKey)
 			}
@@ -221,6 +217,9 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 			processedChapters = len(book.Chapters)
 		}
 
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
 		r.Progress.OnBookComplete(processedChapters, len(book.Chapters))
 		if !bookHasUsableContent(book) {
 			return results, fmt.Errorf("渠道 %s 导出的正文为空，已中止导出", siteKey)
@@ -239,10 +238,6 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 		}
 
 		processed, stage := r.Pipeline.Run(book, resolved.General.Processors)
-		if processed == nil {
-			processed = book
-		}
-		processed = textconv.NormalizeBookLocale(processed, resolved.General.LocaleStyle)
 		if stage == "" {
 			stage = "raw"
 		}
@@ -270,20 +265,6 @@ func (r *Runtime) Download(ctx context.Context, siteKey string, books []model.Bo
 	return results, nil
 }
 
-func normalizeChapterLocale(chapter model.Chapter, localeStyle string) model.Chapter {
-	style := strings.ToLower(strings.TrimSpace(localeStyle))
-	if style == "" || style == "original" || style == "traditional" {
-		return chapter
-	}
-	if style != "simplified" && style != "zh_cn" && style != "zh-cn" && style != "zh-hans" {
-		return chapter
-	}
-	chapter.Title = textconv.ToSimplified(chapter.Title)
-	chapter.Content = textconv.ToSimplified(chapter.Content)
-	chapter.Volume = textconv.ToSimplified(chapter.Volume)
-	return chapter
-}
-
 func shouldReuseChapterCache(general config.GeneralConfig) bool {
 	return !general.DisableCache && general.CacheChapter
 }
@@ -294,7 +275,7 @@ func mergeExistingChapters(siteKey string, target *model.Book, existing *model.B
 	}
 	byID := make(map[string]model.Chapter, len(existing.Chapters))
 	for _, chapter := range existing.Chapters {
-		if (chapter.Downloaded || chapter.Content != "") && canReuseChapterContentForSite(siteKey, chapter.Content) {
+		if chapter.ID != "" && canReuseChapterContentForSite(siteKey, chapter.Content) {
 			byID[chapter.ID] = chapter
 		}
 	}
@@ -316,32 +297,18 @@ func canReuseChapterContentForSite(siteKey, content string) bool {
 	if !strings.EqualFold(strings.TrimSpace(siteKey), "esjzone") {
 		return true
 	}
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	normalized := normalizeContentForValidation(content)
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	normalized = strings.ReplaceAll(normalized, "\u200b", "")
-	normalized = strings.ReplaceAll(normalized, "\ufeff", "")
-	normalized = strings.TrimSpace(normalized)
-	if normalized == "" {
-		return false
-	}
-	if len([]rune(normalized)) < 20 {
-		return false
-	}
-	return true
+	return utf8.RuneCountInString(strings.TrimSpace(normalized)) >= 20
 }
 
 func canReuseChapterContent(content string) bool {
 	content = normalizeContentForValidation(content)
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		trimmed := strings.TrimSpace(line)
-		switch trimmed {
-		case "[\u63d2\u56fe]", "[\u63d2\u5716]", "[\u56fe\u7247]", "[\u5716\u7247]", "[??]":
-			return false
-		}
-		if strings.HasPrefix(trimmed, "[\u63d2\u56fe] ") || strings.HasPrefix(trimmed, "[\u63d2\u5716] ") || strings.HasPrefix(trimmed, "[\u56fe\u7247] ") || strings.HasPrefix(trimmed, "[\u5716\u7247] ") {
-			return false
-		}
-		if strings.HasPrefix(trimmed, "[??] ") {
+		marker, _, _ := strings.Cut(trimmed, " ")
+		switch marker {
+		case "[插图]", "[插圖]", "[图片]", "[圖片]", "[??]":
 			return false
 		}
 	}
@@ -373,23 +340,18 @@ func bookHasUsableContent(book *model.Book) bool {
 // 章节顺序重新编号。removed 为剔除数量；全部章节都是占位项时原样返回，
 // 交给上层按空内容报错。
 func pruneLockedEmptyChapters(chapters []model.Chapter) ([]model.Chapter, int) {
-	if len(chapters) == 0 {
+	skip := func(ch model.Chapter) bool { return ch.Locked && !canReuseChapterContent(ch.Content) }
+	if !slices.ContainsFunc(chapters, skip) {
 		return chapters, 0
 	}
-	kept := make([]model.Chapter, 0, len(chapters))
-	removed := 0
-	for _, chapter := range chapters {
-		if chapter.Locked && !canReuseChapterContent(chapter.Content) {
-			removed++
-			continue
-		}
-		chapter.Order = len(kept) + 1
-		kept = append(kept, chapter)
-	}
-	if removed == 0 || len(kept) == 0 {
+	kept := slices.DeleteFunc(slices.Clone(chapters), skip)
+	if len(kept) == 0 {
 		return chapters, 0
 	}
-	return kept, removed
+	for i := range kept {
+		kept[i].Order = i + 1
+	}
+	return kept, len(chapters) - len(kept)
 }
 
 func (r *Runtime) Search(ctx context.Context, sites []string, keyword string, overallLimit, perSiteLimit int) ([]model.SearchResult, error) {
@@ -486,17 +448,7 @@ func (r *Runtime) CleanLogs(dryRun bool) ([]string, error) {
 }
 
 func (r *Runtime) CleanCache(siteKey string) error {
-	target := r.Config.General.CacheDir
-	if siteKey != "" {
-		target = filepath.Join(target, siteKey)
-	}
-	if _, err := os.Stat(target); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	return os.RemoveAll(target)
+	return store.NewLibrary(r.Config.General.CacheDir).RemoveAll(siteKey)
 }
 
 func (r *Runtime) CleanAllBooks(siteKey string) error {

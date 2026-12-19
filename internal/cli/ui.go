@@ -112,7 +112,7 @@ func StartInteractiveUI(ctx context.Context, configPath string, initialKeyword s
 		spinner:       spin,
 		state:         uiStateInput,
 		keyword:       strings.TrimSpace(initialKeyword),
-		sites:         normalizeSites(sites),
+		sites:         app.NormalizeSiteKeys(sites),
 		chapterCounts: make(map[string]int),
 		selected:      make(map[int]struct{}),
 		status:        "按回车开始搜索，默认使用当前 Web 的默认渠道。",

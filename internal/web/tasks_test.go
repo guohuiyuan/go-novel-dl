@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -139,5 +140,30 @@ func TestDownloadTaskSnapshotSanitizesNonFiniteSpeed(t *testing.T) {
 	}
 	if snapshot.ETA != "" {
 		t.Fatalf("expected eta to be cleared when speed is invalid, got %q", snapshot.ETA)
+	}
+}
+
+func TestConcurrentTaskSnapshot(t *testing.T) {
+	store := NewDownloadTaskStore()
+	task := store.Create("site", "book")
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 1; i <= 200; i++ {
+			store.MarkProgress(task.ID, i, 200, "chapter")
+		}
+	})
+	for range 200 {
+		got, ok := store.Snapshot(task.ID)
+		if !ok || got.ID != task.ID {
+			t.Fatal("missing task")
+		}
+		if len(got.Messages) > 0 {
+			got.Messages[0].Text = "edited"
+		}
+	}
+	wg.Wait()
+	got, _ := store.Snapshot(task.ID)
+	if got.CompletedChapters != 200 || got.Messages[0].Text == "edited" {
+		t.Fatal("invalid snapshot")
 	}
 }

@@ -105,7 +105,11 @@ func TestDescriptionRenderingPreservesNewlines(t *testing.T) {
 		Description: "line1\nline2",
 	}
 
-	htmlOutput := string(renderHTML(book))
+	var buf bytes.Buffer
+	if err := writeHTML(&buf, book); err != nil {
+		t.Fatal(err)
+	}
+	htmlOutput := buf.String()
 	if !strings.Contains(htmlOutput, "line1<br/>line2") {
 		t.Fatalf("expected HTML description to preserve newlines, got: %s", htmlOutput)
 	}

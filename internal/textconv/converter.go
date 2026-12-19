@@ -14,14 +14,9 @@ func NormalizeBookLocale(book *model.Book, localeStyle string) *model.Book {
 	if book == nil {
 		return nil
 	}
-	style := strings.ToLower(strings.TrimSpace(localeStyle))
-	if style == "" || style == "original" || style == "traditional" {
+	if !simplified(localeStyle) {
 		return book
 	}
-	if style != "simplified" && style != "zh_cn" && style != "zh-cn" && style != "zh-hans" {
-		return book
-	}
-
 	converted := book.Clone()
 	converted.Title = ToSimplified(converted.Title)
 	converted.Author = ToSimplified(converted.Author)
@@ -30,9 +25,7 @@ func NormalizeBookLocale(book *model.Book, localeStyle string) *model.Book {
 		converted.Tags[idx] = ToSimplified(tag)
 	}
 	for idx, chapter := range converted.Chapters {
-		converted.Chapters[idx].Title = ToSimplified(chapter.Title)
-		converted.Chapters[idx].Content = ToSimplified(chapter.Content)
-		converted.Chapters[idx].Volume = ToSimplified(chapter.Volume)
+		converted.Chapters[idx] = simplifyChapter(chapter)
 	}
 	return converted
 }
@@ -52,14 +45,9 @@ func ToSimplified(value string) string {
 }
 
 func NormalizeSearchResultsLocale(results []model.SearchResult, localeStyle string) []model.SearchResult {
-	style := strings.ToLower(strings.TrimSpace(localeStyle))
-	if style == "" || style == "original" || style == "traditional" {
+	if !simplified(localeStyle) {
 		return results
 	}
-	if style != "simplified" && style != "zh_cn" && style != "zh-cn" && style != "zh-hans" {
-		return results
-	}
-
 	converted := make([]model.SearchResult, len(results))
 	copy(converted, results)
 	for idx, result := range converted {
@@ -69,4 +57,26 @@ func NormalizeSearchResultsLocale(results []model.SearchResult, localeStyle stri
 		converted[idx].LatestChapter = ToSimplified(result.LatestChapter)
 	}
 	return converted
+}
+
+func simplified(style string) bool {
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "simplified", "zh_cn", "zh-cn", "zh-hans":
+		return true
+	}
+	return false
+}
+
+func NormalizeChapterLocale(ch model.Chapter, style string) model.Chapter {
+	if simplified(style) {
+		return simplifyChapter(ch)
+	}
+	return ch
+}
+
+func simplifyChapter(ch model.Chapter) model.Chapter {
+	ch.Title = ToSimplified(ch.Title)
+	ch.Content = ToSimplified(ch.Content)
+	ch.Volume = ToSimplified(ch.Volume)
+	return ch
 }

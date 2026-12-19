@@ -2,9 +2,11 @@ package exporter
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	stdhtml "html"
 	"html/template"
@@ -12,6 +14,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
@@ -20,12 +23,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/guohuiyuan/go-novel-dl/internal/config"
+	"github.com/guohuiyuan/go-novel-dl/internal/fileutil"
 	"github.com/guohuiyuan/go-novel-dl/internal/model"
 	xdraw "golang.org/x/image/draw"
 	xwebp "golang.org/x/image/webp"
@@ -119,10 +123,9 @@ func (s *Service) Export(book *model.Book, site string, cfg config.OutputConfig,
 		formats = []string{"txt"}
 	}
 
-	if err := os.MkdirAll(outputDir, 0o755); err != nil {
-		return nil, err
+	if strings.Trim(sanitize(site), ". ") == "" || outputDir == "" {
+		return nil, fmt.Errorf("invalid export directory")
 	}
-
 	created := make([]string, 0, len(formats))
 	for _, format := range formats {
 		format = strings.ToLower(strings.TrimSpace(format))
@@ -132,27 +135,24 @@ func (s *Service) Export(book *model.Book, site string, cfg config.OutputConfig,
 
 		filename := buildFilename(book, site, cfg, format)
 		path := filepath.Join(outputDir, sanitize(site), filename)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if slices.Contains(created, path) {
+			continue
+		}
+		err := fileutil.Replace(path, func(w io.Writer) error {
+			switch format {
+			case "txt":
+				return writeTXT(w, book)
+			case "html":
+				return writeHTML(w, book)
+			case "epub":
+				return renderEPUB(w, book, cfg)
+			default:
+				return fmt.Errorf("unsupported export format: %s", format)
+			}
+		})
+		if err != nil {
 			return created, err
 		}
-
-		switch format {
-		case "txt":
-			if err := os.WriteFile(path, renderTXT(book), 0o644); err != nil {
-				return created, err
-			}
-		case "html":
-			if err := os.WriteFile(path, renderHTML(book), 0o644); err != nil {
-				return created, err
-			}
-		case "epub":
-			if err := renderEPUB(path, book, cfg); err != nil {
-				return created, err
-			}
-		default:
-			return created, fmt.Errorf("unsupported export format: %s", format)
-		}
-
 		created = append(created, path)
 	}
 
@@ -260,19 +260,20 @@ func extensionFor(format string) string {
 	}
 }
 
-func renderTXT(book *model.Book) []byte {
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "%s\n", book.Title)
-	fmt.Fprintf(&buf, "Author: %s\n", book.Author)
+func writeTXT(w io.Writer, book *model.Book) error {
+	buf := bufio.NewWriter(w)
+	fmt.Fprintf(buf, "%s\nAuthor: %s\n", book.Title, book.Author)
 	if book.Description != "" {
-		fmt.Fprintf(&buf, "\n%s\n", book.Description)
+		fmt.Fprintf(buf, "\n%s\n", book.Description)
 	}
-
-	for _, chapter := range book.Chapters {
-		fmt.Fprintf(&buf, "\n\n# %s\n\n%s\n", chapter.Title, normalizeTXTChapterContent(chapter.Content))
+	for _, ch := range book.Chapters {
+		fmt.Fprintf(buf, "\n\n# %s\n\n", ch.Title)
+		buf.WriteString(normalizeTXTChapterContent(ch.Content))
+		if err := buf.WriteByte('\n'); err != nil {
+			return err
+		}
 	}
-
-	return buf.Bytes()
+	return buf.Flush()
 }
 
 func normalizeTXTChapterContent(content string) string {
@@ -294,20 +295,10 @@ func normalizeTXTChapterContent(content string) string {
 		if paragraph == "" {
 			continue
 		}
-		lines := strings.Split(paragraph, "\n")
-		cleanedLines := make([]string, 0, len(lines))
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
+		for line := range strings.SplitSeq(paragraph, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				parts = append(parts, "    "+line)
 			}
-			cleanedLines = append(cleanedLines, line)
-		}
-		if len(cleanedLines) == 0 {
-			continue
-		}
-		for _, line := range cleanedLines {
-			parts = append(parts, "    "+line)
 		}
 	}
 	if len(parts) == 0 {
@@ -316,20 +307,20 @@ func normalizeTXTChapterContent(content string) string {
 	return strings.Join(parts, "\n\n\n")
 }
 
-func renderHTML(book *model.Book) []byte {
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title>", escapeHTML(book.Title))
+func writeHTML(w io.Writer, book *model.Book) error {
+	buf := bufio.NewWriter(w)
+	fmt.Fprintf(buf, "<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title>", escapeHTML(book.Title))
 	buf.WriteString("<style>body{font-family:Georgia,serif;max-width:900px;margin:40px auto;padding:0 16px;line-height:1.8;}h1,h2{line-height:1.2;}article{margin:24px 0 40px;}pre{white-space:pre-wrap;font-family:inherit;}</style>")
 	buf.WriteString("</head><body>")
-	fmt.Fprintf(&buf, "<h1>%s</h1><p><strong>%s</strong></p>", escapeHTML(book.Title), escapeHTML(book.Author))
+	fmt.Fprintf(buf, "<h1>%s</h1><p><strong>%s</strong></p>", escapeHTML(book.Title), escapeHTML(book.Author))
 	if book.Description != "" {
-		fmt.Fprintf(&buf, "<p style=\"white-space:pre-line;\">%s</p>", escapeHTMLPreserveNewlines(book.Description))
+		fmt.Fprintf(buf, "<p style=\"white-space:pre-line;\">%s</p>", escapeHTMLPreserveNewlines(book.Description))
 	}
 	for _, chapter := range book.Chapters {
-		fmt.Fprintf(&buf, "<article><h2>%s</h2><pre>%s</pre></article>", escapeHTML(chapter.Title), escapeHTML(chapter.Content))
+		fmt.Fprintf(buf, "<article><h2>%s</h2><pre>%s</pre></article>", escapeHTML(chapter.Title), escapeHTML(chapter.Content))
 	}
 	buf.WriteString("</body></html>")
-	return buf.Bytes()
+	return buf.Flush()
 }
 
 // epubStylesheet combines the built-in stylesheet with the optional user CSS
@@ -350,187 +341,59 @@ func epubStylesheet(cfg config.OutputConfig) ([]byte, error) {
 	return []byte(css), nil
 }
 
-func renderEPUB(path string, book *model.Book, cfg config.OutputConfig) error {
-	if strings.EqualFold(strings.TrimSpace(book.Site), "esjzone") {
-		return renderEPUBLikeESJScript(path, book, cfg)
-	}
+func renderEPUB(w io.Writer, book *model.Book, cfg config.OutputConfig) error {
 	css, err := epubStylesheet(cfg)
 	if err != nil {
 		return err
 	}
-
-	file, err := os.Create(path)
+	build := buildEPUBContent
+	esj := strings.EqualFold(strings.TrimSpace(book.Site), "esjzone")
+	if esj {
+		build = buildEPUBContentLikeESJScript
+	}
+	pkg, err := build(book)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	zw := zip.NewWriter(w)
+	return errors.Join(pkg.writeArchive(zw, css, esj), zw.Close())
+}
 
-	zw := zip.NewWriter(file)
-	if err := writeStoredFile(zw, "mimetype", []byte("application/epub+zip")); err != nil {
-		_ = zw.Close()
+// EPUB requires the first entry to be the uncompressed mimetype. The OPF
+// spine, not the ZIP directory, defines chapter reading order.
+func (pkg *epubPackage) writeArchive(zw *zip.Writer, css []byte, esj bool) error {
+	if err := writeZipFile(zw, "mimetype", []byte("application/epub+zip")); err != nil {
 		return err
 	}
-	if err := writeZipFile(zw, "META-INF/container.xml", []byte(containerXML)); err != nil {
-		_ = zw.Close()
-		return err
+	if esj {
+		for _, dir := range []string{"META-INF/", "OEBPS/"} {
+			if err := writeZipDir(zw, dir); err != nil {
+				return err
+			}
+		}
 	}
-
-	pkg, err := buildEPUBContent(book)
-	if err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipFile(zw, "OEBPS/content.opf", []byte(pkg.OPF)); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipFile(zw, "OEBPS/nav.xhtml", []byte(pkg.Nav)); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipFile(zw, "OEBPS/styles.css", css); err != nil {
-		_ = zw.Close()
-		return err
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{
+		{"META-INF/container.xml", []byte(containerXML)}, {"OEBPS/styles.css", css},
+		{"OEBPS/nav.xhtml", []byte(pkg.Nav)}, {"OEBPS/content.opf", []byte(pkg.OPF)},
+	} {
+		if err := writeZipFile(zw, f.name, f.data); err != nil {
+			return err
+		}
 	}
 	for _, asset := range pkg.Assets {
 		if err := writeZipFile(zw, "OEBPS/"+asset.Href, asset.Data); err != nil {
-			_ = zw.Close()
 			return err
 		}
 	}
-	chapterNames := make([]string, 0, len(pkg.ChapterFiles))
-	for name := range pkg.ChapterFiles {
-		chapterNames = append(chapterNames, name)
-	}
-	sort.Strings(chapterNames)
-	for _, name := range chapterNames {
-		body := pkg.ChapterFiles[name]
-		if err := writeZipFile(zw, "OEBPS/"+name, []byte(body)); err != nil {
-			_ = zw.Close()
+	for _, name := range slices.Sorted(maps.Keys(pkg.ChapterFiles)) {
+		if err := writeZipFile(zw, "OEBPS/"+name, []byte(pkg.ChapterFiles[name])); err != nil {
 			return err
 		}
 	}
-	return zw.Close()
-}
-
-func renderEPUBLikeESJScript(path string, book *model.Book, cfg config.OutputConfig) error {
-	css, err := epubStylesheet(cfg)
-	if err != nil {
-		return err
-	}
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	zw := zip.NewWriter(file)
-	if err := writeStoredFile(zw, "mimetype", []byte("application/epub+zip")); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipDir(zw, "META-INF/"); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipFile(zw, "META-INF/container.xml", []byte(esjContainerXML)); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipDir(zw, "OEBPS/"); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipFile(zw, "OEBPS/styles.css", css); err != nil {
-		_ = zw.Close()
-		return err
-	}
-
-	pkg, err := buildEPUBContentLikeESJScript(book)
-	if err != nil {
-		_ = zw.Close()
-		return err
-	}
-	assetByHref := make(map[string]*epubAsset, len(pkg.Assets))
-	for _, asset := range pkg.Assets {
-		assetByHref[asset.Href] = asset
-	}
-	writtenAsset := make(map[string]struct{}, len(pkg.Assets))
-	if cover, ok := assetByHref["cover.png"]; ok {
-		if err := writeZipFile(zw, "OEBPS/"+cover.Href, cover.Data); err != nil {
-			_ = zw.Close()
-			return err
-		}
-		writtenAsset[cover.Href] = struct{}{}
-	} else if cover, ok := assetByHref["cover.jpg"]; ok {
-		if err := writeZipFile(zw, "OEBPS/"+cover.Href, cover.Data); err != nil {
-			_ = zw.Close()
-			return err
-		}
-		writtenAsset[cover.Href] = struct{}{}
-	}
-	chapterNames := make([]string, 0, len(pkg.ChapterFiles))
-	for name := range pkg.ChapterFiles {
-		chapterNames = append(chapterNames, name)
-	}
-	sort.Slice(chapterNames, func(i, j int) bool {
-		in := 0
-		jn := 0
-		_, _ = fmt.Sscanf(chapterNames[i], "chap_%d.xhtml", &in)
-		_, _ = fmt.Sscanf(chapterNames[j], "chap_%d.xhtml", &jn)
-		return in < jn
-	})
-	for _, name := range chapterNames {
-		chapterNo := 0
-		_, _ = fmt.Sscanf(name, "chap_%d.xhtml", &chapterNo)
-		imagePrefix := fmt.Sprintf("img_%d_", chapterNo-1)
-		chapterImages := make([]string, 0)
-		for href := range assetByHref {
-			if strings.HasPrefix(href, imagePrefix) {
-				chapterImages = append(chapterImages, href)
-			}
-		}
-		sort.Strings(chapterImages)
-		for _, href := range chapterImages {
-			if _, ok := writtenAsset[href]; ok {
-				continue
-			}
-			if err := writeZipFile(zw, "OEBPS/"+href, assetByHref[href].Data); err != nil {
-				_ = zw.Close()
-				return err
-			}
-			writtenAsset[href] = struct{}{}
-		}
-
-		body := pkg.ChapterFiles[name]
-		if err := writeZipFile(zw, "OEBPS/"+name, []byte(body)); err != nil {
-			_ = zw.Close()
-			return err
-		}
-	}
-	remaining := make([]string, 0)
-	for href := range assetByHref {
-		if _, ok := writtenAsset[href]; ok {
-			continue
-		}
-		remaining = append(remaining, href)
-	}
-	sort.Strings(remaining)
-	for _, href := range remaining {
-		if err := writeZipFile(zw, "OEBPS/"+href, assetByHref[href].Data); err != nil {
-			_ = zw.Close()
-			return err
-		}
-	}
-	if err := writeZipFile(zw, "OEBPS/nav.xhtml", []byte(pkg.Nav)); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := writeZipFile(zw, "OEBPS/content.opf", []byte(pkg.OPF)); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	return zw.Close()
+	return nil
 }
 
 func buildEPUBContentLikeESJScript(book *model.Book) (*epubPackage, error) {
@@ -591,57 +454,24 @@ func buildEPUBContentLikeESJScript(book *model.Book) (*epubPackage, error) {
 		chapterBuilds = append(chapterBuilds, chapterBuild{title: title, name: fileName, body: chapterXHTML, images: images})
 	}
 
-	imageBlobCache := make(map[string]struct {
+	type imageBlob struct {
 		data      []byte
 		mediaType string
-		err       error
-	})
+	}
+	imageBlobCache := make(map[string]imageBlob)
 	var cacheMu sync.Mutex
-	fetchOne := func(rawURL string) {
-		cacheMu.Lock()
-		if _, ok := imageBlobCache[rawURL]; ok {
-			cacheMu.Unlock()
+	prefetchImages(uniqueStrings(allImageURLs), 6, func(url string) {
+		data, mediaType, err := downloadAssetForESJ(url, esjExportReferer)
+		if err != nil {
 			return
 		}
-		cacheMu.Unlock()
-
-		data, mediaType, err := downloadAssetForESJ(rawURL, esjExportReferer)
+		data, mediaType, err = compressImageForESJ(data, mediaType)
 		if err == nil {
-			data, mediaType, err = compressImageForESJ(data, mediaType)
+			cacheMu.Lock()
+			imageBlobCache[url] = imageBlob{data, mediaType}
+			cacheMu.Unlock()
 		}
-		cacheMu.Lock()
-		imageBlobCache[rawURL] = struct {
-			data      []byte
-			mediaType string
-			err       error
-		}{data: data, mediaType: mediaType, err: err}
-		cacheMu.Unlock()
-	}
-	prefetchList := uniqueStrings(allImageURLs)
-	jobs := make(chan string, len(prefetchList))
-	var wg sync.WaitGroup
-	workerCount := 6
-	if workerCount > len(prefetchList) {
-		workerCount = len(prefetchList)
-	}
-	if workerCount < 1 {
-		workerCount = 1
-	}
-	for i := 0; i < workerCount; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for item := range jobs {
-				fetchOne(item)
-			}
-		}()
-	}
-	for _, item := range prefetchList {
-		jobs <- item
-	}
-	close(jobs)
-	wg.Wait()
-
+	})
 	assets := make([]*epubAsset, 0)
 	manifestItems := []string{
 		`<item id="css" href="styles.css" media-type="text/css"/>`,
@@ -672,10 +502,8 @@ func buildEPUBContentLikeESJScript(book *model.Book) (*epubPackage, error) {
 		navPoints = append(navPoints, fmt.Sprintf(`<li><a href="%s">%s</a></li>`, chap.name, escapeHTML(chap.title)))
 
 		for _, image := range chap.images {
-			cacheMu.Lock()
 			cached := imageBlobCache[image.url]
-			cacheMu.Unlock()
-			if cached.err != nil || len(cached.data) == 0 {
+			if len(cached.data) == 0 {
 				continue
 			}
 			ext := imageExtensionForESJ(cached.mediaType)
@@ -690,11 +518,8 @@ func buildEPUBContentLikeESJScript(book *model.Book) (*epubPackage, error) {
 
 	nav := fmt.Sprintf(esjNavTemplate, strings.Join(navPoints, ""))
 	coverMeta := ""
-	for _, item := range manifestItems {
-		if strings.Contains(item, `id="cover-image"`) {
-			coverMeta = `<meta name="cover" content="cover-image" />`
-			break
-		}
+	if coverImageHref != "" {
+		coverMeta = `<meta name="cover" content="cover-image" />`
 	}
 	uid := fmt.Sprintf("id-%d", time.Now().UTC().UnixMilli())
 	opf := fmt.Sprintf(esjContentOPFTemplate,
@@ -718,6 +543,9 @@ func downloadAssetForESJ(rawURL, referer string) ([]byte, string, error) {
 	rawURL = normalizeAssetURL(rawURL, referer)
 	if rawURL == "" {
 		return nil, "", fmt.Errorf("empty asset url")
+	}
+	if isDataImageURL(rawURL) {
+		return decodeDataImageURL(rawURL)
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	var lastErr error
@@ -1318,25 +1146,24 @@ func (f *epubAssetFetcher) finishInflight(rawURL string, asset *epubAsset, err e
 }
 
 func (f *epubAssetFetcher) PrefetchImages(urls []string, workers int) {
+	prefetchImages(urls, workers, func(url string) { _, _ = f.ResolveImage(url) })
+}
+
+func prefetchImages(urls []string, workers int, fetch func(string)) {
 	if len(urls) == 0 {
 		return
 	}
 	if workers <= 0 {
 		workers = 4
 	}
-	if workers > 8 {
-		workers = 8
-	}
-	jobs := make(chan string, len(urls))
+	jobs := make(chan string)
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for rawURL := range jobs {
-				_, _ = f.ResolveImage(rawURL)
+	for range min(workers, 8, len(urls)) {
+		wg.Go(func() {
+			for url := range jobs {
+				fetch(url)
 			}
-		}()
+		})
 	}
 	for _, rawURL := range urls {
 		jobs <- rawURL
@@ -1639,20 +1466,11 @@ func decodeRasterImage(data []byte, mediaType string) (image.Image, error) {
 	}
 }
 
-func writeStoredFile(zw *zip.Writer, name string, data []byte) error {
-	header := &zip.FileHeader{Name: name, Method: zip.Store}
-	header.SetMode(0o644)
-	header.Modified = time.Now().UTC()
-	w, err := zw.CreateHeader(header)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(data)
-	return err
-}
-
 func writeZipFile(zw *zip.Writer, name string, data []byte) error {
 	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+	if name == "mimetype" {
+		header.Method = zip.Store
+	}
 	header.SetMode(0o644)
 	header.Modified = time.Now().UTC()
 	w, err := zw.CreateHeader(header)
@@ -1681,8 +1499,10 @@ func fallback(value, other string) string {
 	return value
 }
 
+var unsafeFilenameChars = regexp.MustCompile(`[\\/:*?"<>|]+`)
+
 func sanitize(value string) string {
-	value = regexp.MustCompile(`[\\/:*?"<>|]+`).ReplaceAllString(value, "_")
+	value = unsafeFilenameChars.ReplaceAllString(value, "_")
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "book"
@@ -1699,13 +1519,6 @@ const containerXML = `<?xml version="1.0"?>
   <rootfiles>
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
-</container>`
-
-const esjContainerXML = `<?xml version="1.0"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-	<rootfiles>
-		<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-	</rootfiles>
 </container>`
 
 const esjContentOPFTemplate = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
@@ -1766,19 +1579,6 @@ const navTemplate = `<?xml version="1.0" encoding="utf-8"?>
   </nav>
 </body>
 </html>`
-
-const ncxTemplate = `<?xml version="1.0" encoding="utf-8"?>
-<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN"
-  "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">
-<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
-  <head>
-    <meta name="dtb:uid" content="%s"/>
-  </head>
-  <docTitle><text>%s</text></docTitle>
-  <navMap>
-    %s
-  </navMap>
-</ncx>`
 
 const esjEPUBParagraphCSS = `.novel-paragraph{margin:0;line-height:1.9;text-indent:2em;}.novel-paragraph + .novel-paragraph{margin-top:3.8em;}`
 

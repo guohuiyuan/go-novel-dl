@@ -40,7 +40,7 @@ func NormalizeParagraphs(content string) string {
 		paragraphs = append(paragraphs, joinParagraphBlock(block)...)
 		block = block[:0]
 	}
-	for _, raw := range strings.Split(content, "\n") {
+	for raw := range strings.SplitSeq(content, "\n") {
 		line := normalizeParagraphLine(raw)
 		if line == "" {
 			flush()
@@ -57,21 +57,39 @@ func joinParagraphBlock(lines []string) []string {
 	if len(lines) == 0 {
 		return nil
 	}
+	if len(lines) == 1 {
+		return lines
+	}
 	wrapWidth := detectFixedWrapWidth(lines)
 	paragraphs := make([]string, 0, len(lines))
-	lastFragment := ""
-
-	for _, line := range lines {
-		if len(paragraphs) > 0 &&
-			!isStandaloneContentLine(lastFragment) &&
-			!isStandaloneContentLine(line) &&
-			shouldJoinParagraph(lastFragment, line, wrapWidth) {
-			paragraphs[len(paragraphs)-1] = joinParagraphLines(paragraphs[len(paragraphs)-1], line)
-			lastFragment = line
-			continue
+	var joined strings.Builder
+	start := 0
+	standalone := isStandaloneContentLine(lines[0])
+	for i := 1; i <= len(lines); i++ {
+		if i < len(lines) {
+			previous, line := lines[i-1], lines[i]
+			prevStandalone := standalone
+			standalone = isStandaloneContentLine(line)
+			if !prevStandalone && !standalone && shouldJoinParagraph(previous, line, wrapWidth) {
+				if joined.Len() == 0 {
+					joined.WriteString(previous)
+				}
+				last, _ := utf8.DecodeLastRuneInString(previous)
+				first, _ := utf8.DecodeRuneInString(line)
+				if needsParagraphSpace(last, first) {
+					joined.WriteByte(' ')
+				}
+				joined.WriteString(line)
+				continue
+			}
 		}
-		paragraphs = append(paragraphs, line)
-		lastFragment = line
+		paragraph := lines[start]
+		if joined.Len() > 0 {
+			paragraph = joined.String()
+			joined.Reset()
+		}
+		paragraphs = append(paragraphs, paragraph)
+		start = i
 	}
 	return paragraphs
 }
@@ -83,8 +101,10 @@ func normalizeParagraphLine(line string) string {
 	if contentImageLineRe.MatchString(trimmed) {
 		return trimmed
 	}
-	line = strings.ReplaceAll(line, "\u00a0", " ")
-	return strings.Join(strings.Fields(line), " ")
+	if strings.IndexFunc(trimmed, unicode.IsSpace) < 0 {
+		return trimmed
+	}
+	return strings.Join(strings.Fields(trimmed), " ")
 }
 
 func isStandaloneContentLine(line string) bool {
@@ -95,15 +115,18 @@ func isStandaloneContentLine(line string) bool {
 	if contentDateLineRe.MatchString(line) || contentImageLineRe.MatchString(line) {
 		return true
 	}
-	if utf8.RuneCountInString(line) <= 48 && contentChapterLineRe.MatchString(line) {
+	if contentChapterLineRe.MatchString(line) && utf8.RuneCountInString(line) <= 48 {
 		return true
 	}
 	return strings.HasPrefix(line, "－－") && strings.HasSuffix(line, "完")
 }
 
 func detectFixedWrapWidth(lines []string) int {
-	lengthCounts := make(map[int]int)
-	unterminatedCounts := make(map[int]int)
+	if len(lines) < paragraphWrapMinCluster {
+		return 0
+	}
+	type counts struct{ lines, open int }
+	widths := make(map[int]counts)
 	maxLength := 0
 	eligibleLines := 0
 	for _, line := range lines {
@@ -115,10 +138,12 @@ func detectFixedWrapWidth(lines []string) int {
 			continue
 		}
 		eligibleLines++
-		lengthCounts[length]++
+		c := widths[length]
+		c.lines++
 		if !hasParagraphTerminal(line) {
-			unterminatedCounts[length]++
+			c.open++
 		}
+		widths[length] = c
 		if length > maxLength {
 			maxLength = length
 		}
@@ -126,15 +151,15 @@ func detectFixedWrapWidth(lines []string) int {
 
 	bestWidth := 0
 	bestCluster := 0
-	for candidate := paragraphWrapMinWidth; candidate <= maxLength; candidate++ {
-		cluster := 0
-		unterminated := 0
-		for length, count := range lengthCounts {
-			if length > candidate || length < candidate-paragraphWrapTolerance {
-				continue
-			}
-			cluster += count
-			unterminated += unterminatedCounts[length]
+	// A winning window can slide right until its shortest line would
+	// drop out or it reaches maxLength. Only test those right edges.
+	for width := range widths {
+		candidate := min(width+paragraphWrapTolerance, maxLength)
+		cluster, unterminated := 0, 0
+		for length := candidate - paragraphWrapTolerance; length <= candidate; length++ {
+			c := widths[length]
+			cluster += c.lines
+			unterminated += c.open
 		}
 		if cluster < paragraphWrapMinCluster || unterminated < paragraphWrapMinUnterminated ||
 			cluster*2 < eligibleLines {
@@ -190,15 +215,6 @@ func hasParagraphTerminal(value string) bool {
 		return strings.ContainsRune(paragraphTerminals, last)
 	}
 	return false
-}
-
-func joinParagraphLines(previous, current string) string {
-	last, _ := utf8.DecodeLastRuneInString(previous)
-	first, _ := utf8.DecodeRuneInString(current)
-	if needsParagraphSpace(last, first) {
-		return previous + " " + current
-	}
-	return previous + current
 }
 
 func needsParagraphSpace(left, right rune) bool {

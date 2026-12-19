@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,6 +108,7 @@ func (configTaskPersister) Delete(id string) error {
 
 type DownloadTaskStore struct {
 	mu        sync.RWMutex
+	persistMu sync.Mutex
 	seq       uint64
 	tasks     map[string]*DownloadTask
 	persister taskPersister
@@ -175,20 +177,16 @@ func (s *DownloadTaskStore) Create(siteKey string, bookID string, opts ...Downlo
 
 	s.mu.Lock()
 	s.tasks[id] = task
-	persister := s.persister
 	snapshot := cloneTask(task)
 	s.mu.Unlock()
-
-	if persister != nil {
-		_ = persister.Save(taskRecordFromSnapshot(snapshot))
-	}
+	s.persist(id)
 	return snapshot
 }
 
 func (s *DownloadTaskStore) Snapshot(id string) (DownloadTask, bool) {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	task, ok := s.tasks[id]
-	s.mu.RUnlock()
 	if !ok {
 		return DownloadTask{}, false
 	}
@@ -218,11 +216,8 @@ func (s *DownloadTaskStore) Delete(id string) bool {
 	if ok {
 		delete(s.tasks, id)
 	}
-	persister := s.persister
 	s.mu.Unlock()
-	if persister != nil {
-		_ = persister.Delete(id)
-	}
+	s.persist(id)
 	return ok
 }
 
@@ -447,19 +442,11 @@ func (s *DownloadTaskStore) MarkCompleted(id string, title string, coverURL stri
 
 func hasEPUBExport(exported []string) bool {
 	for _, item := range exported {
-		if strings.EqualFold(strings.TrimSpace(filepathExt(item)), ".epub") {
+		if strings.EqualFold(filepath.Ext(strings.TrimSpace(item)), ".epub") {
 			return true
 		}
 	}
 	return false
-}
-
-func filepathExt(path string) string {
-	idx := strings.LastIndex(path, ".")
-	if idx < 0 {
-		return ""
-	}
-	return path[idx:]
 }
 
 func formatElapsedDuration(d time.Duration) string {
@@ -501,11 +488,29 @@ func (s *DownloadTaskStore) update(id string, mutate func(task *DownloadTask)) {
 	}
 	mutate(task)
 	task.UpdatedAt = time.Now().UTC()
-	persister := s.persister
-	snapshot := cloneTask(task)
 	s.mu.Unlock()
-	if persister != nil {
-		_ = persister.Save(taskRecordFromSnapshot(snapshot))
+	s.persist(id)
+}
+
+// Serialize storage operations without holding the task map lock during I/O.
+// Re-read the latest state so a delayed progress save cannot resurrect a task.
+func (s *DownloadTaskStore) persist(id string) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.RLock()
+	p := s.persister
+	s.mu.RUnlock()
+	if p == nil {
+		return
+	}
+	var err error
+	if task, ok := s.Snapshot(id); ok {
+		err = p.Save(taskRecordFromSnapshot(task))
+	} else {
+		err = p.Delete(id)
+	}
+	if err != nil {
+		fmt.Printf("warn: persist task %s: %v\n", id, err)
 	}
 }
 

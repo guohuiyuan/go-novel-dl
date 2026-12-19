@@ -54,28 +54,6 @@ func runInteractive(ctx context.Context, configPath string, initialKeyword strin
 	return StartInteractiveUI(ctx, configPath, initialKeyword, sites)
 }
 
-func interactiveDownloadInput(runtime *app.Runtime) (string, []model.BookRef, error) {
-	console := runtime.Console
-	sites := runtime.Registry.Keys()
-	idx, err := console.Select("选择渠道", sites)
-	if err != nil {
-		return "", nil, err
-	}
-	bookID, err := console.Prompt("小说 ID")
-	if err != nil {
-		return "", nil, err
-	}
-	start, err := console.Prompt("起始章节 ID（可选）")
-	if err != nil {
-		return "", nil, err
-	}
-	end, err := console.Prompt("结束章节 ID（可选）")
-	if err != nil {
-		return "", nil, err
-	}
-	return sites[idx], []model.BookRef{{BookID: strings.TrimSpace(bookID), StartID: strings.TrimSpace(start), EndID: strings.TrimSpace(end)}}, nil
-}
-
 func interactiveExportInput(runtime *app.Runtime) (string, []model.BookRef, error) {
 	console := runtime.Console
 	sites, err := runtime.ListStoredSites()

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -224,6 +225,10 @@ func (s *Service) handleDiscoveryList(c *gin.Context) {
 	if pageSize > maxDiscoveryPageSize {
 		pageSize = maxDiscoveryPageSize
 	}
+	if page > (math.MaxInt-1)/pageSize {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid page"})
+		return
+	}
 	offset := (page - 1) * pageSize
 	cacheKey := fmt.Sprintf("list:%s:%s:%d:%d", siteKey, listID, page, pageSize)
 	if raw, ok := s.getDiscoveryCache().get(cacheKey); ok {
@@ -303,7 +308,7 @@ func fetchDiscoveryListPage(
 			total = declaredTotal
 		}
 		if !page.HasMore && total > 0 {
-			total = maxInt(total, offset+len(page.Books))
+			total = max(total, offset+len(page.Books))
 		}
 		return page.Books, total, page.HasMore, nil
 	}

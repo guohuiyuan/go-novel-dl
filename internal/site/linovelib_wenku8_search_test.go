@@ -31,7 +31,7 @@ func TestSearchCachedResultsMatchesSimplifiedKeyword(t *testing.T) {
 		{Site: "linovelib", BookID: "1", Title: "與妳共墜地獄", Author: "替罪羊", Description: "黑暗恋爱"},
 		{Site: "linovelib", BookID: "2", Title: "世界上最透明的故事", Author: "杉井光", Description: "悬疑推理"},
 	}
-	results := searchCachedResults(items, "与你共坠地狱", 10)
+	results := searchCachedResults(indexResults(items), "与你共坠地狱", 10)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 matched result, got %d", len(results))
 	}

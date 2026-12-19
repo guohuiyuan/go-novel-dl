@@ -556,3 +556,30 @@ func TestBookshelfSortsLegacyRowsByRealTimestamp(t *testing.T) {
 		t.Fatalf("expected the newer book first, got %+v", items)
 	}
 }
+
+func TestDeleteFolderPreservesReadingHistory(t *testing.T) {
+	resetSiteCatalogForTest(t)
+	folder, err := CreateBookshelfFolder(nil, "shelf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"read", "unread"} {
+		_, err := AddBookshelfBook(BookshelfBookInput{ParentID: &folder.ID, Site: "test", BookID: id, Title: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := UpdateBookshelfProgress(BookshelfProgressInput{Site: "test", BookID: "read", ChapterID: "1", Page: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteBookshelfItem(folder.ID); err != nil {
+		t.Fatal(err)
+	}
+	history, err := ListBookshelfHistory(10)
+	if err != nil || len(history) != 1 || history[0].BookID != "read" || !history[0].Implicit || history[0].ParentID != nil || history[0].LastReadPage != 5 {
+		t.Fatal(history, err)
+	}
+	if root, err := ListBookshelfItems(nil); err != nil || len(root) != 0 {
+		t.Fatal(root, err)
+	}
+}

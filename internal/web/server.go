@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,9 +17,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	goRuntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -56,41 +60,9 @@ type Service struct {
 	PageSize       int
 	SiteWarnings   []SiteWarning
 	SiteStats      []SiteStat
-	SiteConfigs    []config.SiteCatalogRecord
-	ParamSupports  []config.SiteParameterSupport
 	ContentCache   *webContentCache
 	DiscoveryCache *webDiscoveryCache
 	cacheMu        sync.Mutex
-}
-
-type webContentCache struct {
-	mu           sync.Mutex
-	books        map[string]cachedBookDetail
-	chapters     map[string]cachedChapterContent
-	bookCalls    map[string]*bookDetailCall
-	chapterCalls map[string]*chapterContentCall
-}
-
-type cachedBookDetail struct {
-	book      *model.Book
-	expiresAt time.Time
-}
-
-type cachedChapterContent struct {
-	chapter   model.Chapter
-	expiresAt time.Time
-}
-
-type bookDetailCall struct {
-	done chan struct{}
-	book *model.Book
-	err  error
-}
-
-type chapterContentCall struct {
-	done    chan struct{}
-	chapter model.Chapter
-	err     error
 }
 
 type SiteWarning struct {
@@ -195,6 +167,18 @@ func routeListenAddress(address string) string {
 }
 
 func newService(configPath string) (*Service, error) {
+	tasks := NewDownloadTaskStore()
+	service, err := loadService(configPath, tasks)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tasks.HydrateFromConfig(); err != nil {
+		fmt.Printf("warn: download task hydrate failed: %v\n", err)
+	}
+	return service, nil
+}
+
+func loadService(configPath string, tasks *DownloadTaskStore) (*Service, error) {
 	console := ui.NewConsole(strings.NewReader(""), io.Discard, io.Discard)
 	cfg, _, err := app.LoadOrInitConfig(console, configPath)
 	if err != nil {
@@ -217,14 +201,7 @@ func newService(configPath string) (*Service, error) {
 
 	warnings := collectSiteWarnings(runtime)
 	stats := collectSiteStats(runtime)
-	siteConfigs, _ := config.ListSiteCatalog()
-	paramSupports := config.SiteParameterSupports()
 	generalConfig, _ := config.LoadGeneralConfig()
-
-	tasks := NewDownloadTaskStore()
-	if _, err := tasks.HydrateFromConfig(); err != nil {
-		fmt.Printf("warn: download task hydrate failed: %v\n", err)
-	}
 
 	return &Service{
 		Config:         cfg,
@@ -237,54 +214,27 @@ func newService(configPath string) (*Service, error) {
 		PageSize:       pageSize,
 		SiteWarnings:   warnings,
 		SiteStats:      stats,
-		SiteConfigs:    siteConfigs,
-		ParamSupports:  paramSupports,
 		ContentCache:   newWebContentCache(),
 		DiscoveryCache: newWebDiscoveryCache(),
 	}, nil
 }
 
-func (s *Service) reloadRuntime() error {
-	console := ui.NewConsole(strings.NewReader(""), io.Discard, io.Discard)
-	cfg, _, err := app.LoadOrInitConfig(console, s.ConfigPath)
-	if err != nil {
-		return err
-	}
-	runtime := app.NewRuntime(cfg, console)
-	runtime.Progress = progress.NullReporter{}
-
-	s.Config = cfg
-	if general, err := config.LoadGeneralConfig(); err == nil {
-		s.GeneralConfig = general
-	}
-	s.Runtime = runtime
-	s.PageSize = webPageSizeFromConfig(cfg)
-	allSources := searchableSourceDescriptors(runtime.Registry.SiteDescriptors(runtime.AllSearchSites()))
-	sourceTags, err := config.EnsureSourceTags(sourceTagDefaults(allSources))
-	if err != nil {
-		return err
-	}
-	applySourceTags(allSources, sourceTags)
-	s.AllSources = allSources
-	s.DefaultSources = defaultAvailableDescriptors(allSources)
-	s.SiteWarnings = collectSiteWarnings(runtime)
-	s.SiteStats = collectSiteStats(runtime)
-	s.SiteConfigs, _ = config.ListSiteCatalog()
-	s.ParamSupports = config.SiteParameterSupports()
-	s.resetContentCache()
-	s.cacheMu.Lock()
-	s.DiscoveryCache = newWebDiscoveryCache()
-	s.cacheMu.Unlock()
-	return nil
+// Each request keeps its configuration snapshot for its entire lifetime.
+// Reloads publish a complete replacement while retaining active tasks.
+type liveService struct {
+	current atomic.Pointer[Service]
+	mu      sync.Mutex
 }
 
-func newWebContentCache() *webContentCache {
-	return &webContentCache{
-		books:        make(map[string]cachedBookDetail),
-		chapters:     make(map[string]cachedChapterContent),
-		bookCalls:    make(map[string]*bookDetailCall),
-		chapterCalls: make(map[string]*chapterContentCall),
+func (live *liveService) reload() error {
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	current := live.current.Load()
+	next, err := loadService(current.ConfigPath, current.Tasks)
+	if err == nil {
+		live.current.Store(next)
 	}
+	return err
 }
 
 func (s *Service) contentCache() *webContentCache {
@@ -300,16 +250,6 @@ func (s *Service) resetContentCache() {
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	s.ContentCache = newWebContentCache()
-}
-
-func (s *Service) hasESJAuthConfigured() bool {
-	if s == nil || s.Config == nil {
-		return false
-	}
-	resolved := s.Config.ResolveSiteConfig("esjzone")
-	hasCookie := strings.TrimSpace(resolved.Cookie) != ""
-	hasCredentials := strings.TrimSpace(resolved.Username) != "" && strings.TrimSpace(resolved.Password) != ""
-	return hasCookie || hasCredentials
 }
 
 func collectSiteWarnings(runtime *app.Runtime) []SiteWarning {
@@ -382,7 +322,9 @@ func disableWebAssetCache(c *gin.Context) {
 	c.Header("Expires", "0")
 }
 
-func newRouter(service *Service) *gin.Engine {
+func newRouter(initial *Service) *gin.Engine {
+	var live liveService
+	live.current.Store(initial)
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.Default()
 	router.SetTrustedProxies(nil)
@@ -404,6 +346,7 @@ func newRouter(service *Service) *gin.Engine {
 
 	group := router.Group(RoutePrefix)
 	group.GET("/", func(c *gin.Context) {
+		service := live.current.Load()
 		disableWebAssetCache(c)
 		c.HTML(http.StatusOK, "index.html", gin.H{
 			"Root":           RoutePrefix,
@@ -431,6 +374,7 @@ func newRouter(service *Service) *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 	group.GET("/api/meta", func(c *gin.Context) {
+		service := live.current.Load()
 		c.JSON(http.StatusOK, gin.H{
 			"default_sources": service.DefaultSources,
 			"all_sources":     service.AllSources,
@@ -481,7 +425,7 @@ func newRouter(service *Service) *gin.Engine {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		if err := service.reloadRuntime(); err != nil {
+		if err := live.reload(); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
@@ -540,10 +484,11 @@ func newRouter(service *Service) *gin.Engine {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		if err := service.reloadRuntime(); err != nil {
+		if err := live.reload(); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
+		service := live.current.Load()
 		c.JSON(http.StatusOK, gin.H{
 			"item":          item,
 			"site_warnings": service.SiteWarnings,
@@ -559,6 +504,7 @@ func newRouter(service *Service) *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"items": items})
 	})
 	group.PUT("/api/source-tags/:site", func(c *gin.Context) {
+		service := live.current.Load()
 		siteKey := strings.ToLower(strings.TrimSpace(c.Param("site")))
 		if !service.hasSource(siteKey) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "source is not available"})
@@ -576,10 +522,14 @@ func newRouter(service *Service) *gin.Engine {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		service.setSourceTags(siteKey, item.Tags)
+		if err := live.reload(); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{"item": item})
 	})
 	group.GET("/api/books/detail", func(c *gin.Context) {
+		service := live.current.Load()
 		siteKey := strings.TrimSpace(c.Query("site"))
 		bookID := strings.TrimSpace(c.Query("book_id"))
 		if siteKey == "" || bookID == "" {
@@ -592,15 +542,17 @@ func newRouter(service *Service) *gin.Engine {
 			return
 		}
 
+		page := queryPositiveInt(c, "chapter_page", 1)
+		size := min(queryPositiveInt(c, "chapter_page_size", defaultWebChapterPageSize), maxWebChapterPageSize)
 		if queryBool(c.Query("local")) {
-			book, err := service.localBookDetail(siteKey, bookID)
+			book, total, err := service.Runtime.Library.LoadBookPage(siteKey, bookID, page, size)
 			if err != nil {
 				c.JSON(http.StatusNotFound, gin.H{"error": "book has not been downloaded to server local storage"})
 				return
 			}
-			chapterPage := queryPositiveInt(c, "chapter_page", 1)
-			chapterPageSize := queryPositiveInt(c, "chapter_page_size", defaultWebChapterPageSize)
-			c.JSON(http.StatusOK, paginateBookDetail(book, chapterPage, chapterPageSize))
+			style := service.Config.ResolveSiteConfig(siteKey).General.LocaleStyle
+			book = textconv.NormalizeBookLocale(book, style)
+			c.JSON(http.StatusOK, bookDetailResponse{*book, chapterPage(total, page, size)})
 			return
 		}
 
@@ -613,11 +565,10 @@ func newRouter(service *Service) *gin.Engine {
 			return
 		}
 
-		chapterPage := queryPositiveInt(c, "chapter_page", 1)
-		chapterPageSize := queryPositiveInt(c, "chapter_page_size", defaultWebChapterPageSize)
-		c.JSON(http.StatusOK, paginateBookDetail(book, chapterPage, chapterPageSize))
+		c.JSON(http.StatusOK, paginateBookDetail(book, page, size))
 	})
 	group.GET("/api/books/cached", func(c *gin.Context) {
+		service := live.current.Load()
 		siteKey := strings.TrimSpace(c.Query("site"))
 		bookID := strings.TrimSpace(c.Query("book_id"))
 		if siteKey == "" || bookID == "" {
@@ -631,10 +582,11 @@ func newRouter(service *Service) *gin.Engine {
 		}
 		c.JSON(http.StatusOK, gin.H{"cached": cached})
 	})
-	group.GET("/api/discovery/catalog", service.handleDiscoveryCatalog)
-	group.GET("/api/discovery/list", service.handleDiscoveryList)
-	group.GET("/api/discovery/trending", service.handleDiscoveryTrending)
+	group.GET("/api/discovery/catalog", func(c *gin.Context) { live.current.Load().handleDiscoveryCatalog(c) })
+	group.GET("/api/discovery/list", func(c *gin.Context) { live.current.Load().handleDiscoveryList(c) })
+	group.GET("/api/discovery/trending", func(c *gin.Context) { live.current.Load().handleDiscoveryTrending(c) })
 	group.POST("/api/search", func(c *gin.Context) {
+		service := live.current.Load()
 		var req searchRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
@@ -656,7 +608,7 @@ func newRouter(service *Service) *gin.Engine {
 			return
 		}
 
-		sites := normalizeSites(req.Sites)
+		sites := app.NormalizeSiteKeys(req.Sites)
 		allowedSites := descriptorKeySet(service.AllSources)
 		if len(sites) > 0 {
 			sites = filterAllowedSites(sites, allowedSites)
@@ -683,18 +635,21 @@ func newRouter(service *Service) *gin.Engine {
 		}
 		page := clampPositive(req.Page, 1)
 		pageSize := clampPositive(req.PageSize, service.PageSize)
-		fetchLimit := page*pageSize + 1
-		siteLimit := req.SiteLimit
-		if siteLimit < fetchLimit {
-			siteLimit = fetchLimit
+		// Bound requests before passing them to providers that allocate by limit.
+		const maxSearchWindow = 10000
+		if pageSize <= 0 || page > maxSearchWindow/pageSize || max(req.SiteLimit, req.Limit) > maxSearchWindow+1 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "search window exceeds 10000 results"})
+			return
 		}
+		fetchLimit := page*pageSize + 1
+		siteLimit := max(req.SiteLimit, fetchLimit)
 
 		ctx, cancel := context.WithTimeout(c.Request.Context(), searchTimeoutForSites(sites))
 		defer cancel()
 
 		response, err := service.Runtime.HybridSearch(ctx, req.Keyword, app.HybridSearchOptions{
 			Sites:        sites,
-			OverallLimit: maxInt(req.Limit, fetchLimit),
+			OverallLimit: max(req.Limit, fetchLimit),
 			PerSiteLimit: siteLimit,
 			Exact:        req.Exact,
 			Tag:          req.Tag,
@@ -707,6 +662,7 @@ func newRouter(service *Service) *gin.Engine {
 		c.JSON(http.StatusOK, paginateSearchResponse(response, page, pageSize))
 	})
 	group.POST("/api/sources/speedtest", func(c *gin.Context) {
+		service := live.current.Load()
 		var req sourceSpeedRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
@@ -716,6 +672,7 @@ func newRouter(service *Service) *gin.Engine {
 		c.JSON(http.StatusOK, response)
 	})
 	group.POST("/api/download-tasks", func(c *gin.Context) {
+		service := live.current.Load()
 		var req downloadRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
@@ -743,20 +700,18 @@ func newRouter(service *Service) *gin.Engine {
 			Target:   target,
 			Formats:  formats,
 		})
-		if target == DownloadTaskTargetExport || target == DownloadTaskTargetBrowser {
-			service.startExportTask(task.ID, req)
-		} else {
-			service.startDownloadTask(task.ID, req)
-		}
+		service.startDownloadTask(task.ID, req)
 
 		c.JSON(http.StatusAccepted, gin.H{
 			"task": task,
 		})
 	})
 	group.GET("/api/download-tasks", func(c *gin.Context) {
+		service := live.current.Load()
 		c.JSON(http.StatusOK, gin.H{"tasks": service.Tasks.List()})
 	})
 	group.GET("/api/download-tasks/:id", func(c *gin.Context) {
+		service := live.current.Load()
 		task, ok := service.Tasks.Snapshot(c.Param("id"))
 		if !ok {
 			c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
@@ -765,6 +720,7 @@ func newRouter(service *Service) *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"task": task})
 	})
 	group.DELETE("/api/download-tasks/:id", func(c *gin.Context) {
+		service := live.current.Load()
 		id := strings.TrimSpace(c.Param("id"))
 		if !service.Tasks.Delete(id) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
@@ -779,21 +735,32 @@ func newRouter(service *Service) *gin.Engine {
 			return
 		}
 
-		absPath, err := filepath.Abs(filePath)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
-			return
-		}
-
-		if _, err := os.Stat(absPath); err != nil {
+		root, err := filepath.Abs(live.current.Load().Config.General.OutputDir)
+		path, errPath := filepath.Abs(filePath)
+		rel, errRel := filepath.Rel(root, path)
+		ext := strings.ToLower(filepath.Ext(path))
+		if err != nil || errPath != nil || errRel != nil || !filepath.IsLocal(rel) ||
+			(ext != ".epub" && ext != ".txt" && ext != ".html") {
 			c.JSON(http.StatusNotFound, gin.H{"error": "file not found"})
 			return
 		}
-
-		fileName := filepath.Base(absPath)
-		c.FileAttachment(absPath, fileName)
+		f, err := os.OpenInRoot(root, rel)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "file not found"})
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			c.JSON(http.StatusNotFound, gin.H{"error": "file not found"})
+			return
+		}
+		name := filepath.Base(rel)
+		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+		http.ServeContent(c.Writer, c.Request, name, info.ModTime(), f)
 	})
 	group.GET("/api/chapter-content", func(c *gin.Context) {
+		service := live.current.Load()
 		siteKey := strings.TrimSpace(c.Query("site"))
 		bookID := strings.TrimSpace(c.Query("book_id"))
 		chapterID := strings.TrimSpace(c.Query("chapter_id"))
@@ -829,7 +796,7 @@ func newRouter(service *Service) *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"chapter": result})
 	})
 
-	registerBookshelfRoutes(group, service)
+	registerBookshelfRoutes(group, &live)
 
 	return router
 }
@@ -842,7 +809,7 @@ func parseBookshelfParentID(raw string) (*uint, bool) {
 	if raw == "" || raw == "0" || strings.EqualFold(raw, "null") || strings.EqualFold(raw, "root") {
 		return nil, true
 	}
-	value, err := strconv.ParseUint(raw, 10, 64)
+	value, err := strconv.ParseUint(raw, 10, strconv.IntSize)
 	if err != nil || value == 0 {
 		return nil, false
 	}
@@ -851,7 +818,7 @@ func parseBookshelfParentID(raw string) (*uint, bool) {
 }
 
 func parseBookshelfID(raw string) (uint, bool) {
-	value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, strconv.IntSize)
 	if err != nil || value == 0 {
 		return 0, false
 	}
@@ -867,7 +834,7 @@ func normalizeWebTaskTarget(raw string) string {
 	}
 }
 
-func registerBookshelfRoutes(group *gin.RouterGroup, service *Service) {
+func registerBookshelfRoutes(group *gin.RouterGroup, live *liveService) {
 	group.GET("/api/bookshelf/items", func(c *gin.Context) {
 		parentID, ok := parseBookshelfParentID(c.Query("parent_id"))
 		if !ok {
@@ -883,6 +850,10 @@ func registerBookshelfRoutes(group *gin.RouterGroup, service *Service) {
 		if pageSize > 0 {
 			if pageSize > 200 {
 				pageSize = 200
+			}
+			if page-1 > math.MaxInt/pageSize {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid page"})
+				return
 			}
 			offset := (page - 1) * pageSize
 			items, total, err = config.ListBookshelfItemsPage(parentID, offset, pageSize)
@@ -1020,6 +991,7 @@ func registerBookshelfRoutes(group *gin.RouterGroup, service *Service) {
 	})
 
 	group.POST("/api/bookshelf/items/:id/cache", func(c *gin.Context) {
+		service := live.current.Load()
 		id, ok := parseBookshelfID(c.Param("id"))
 		if !ok {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
@@ -1142,6 +1114,10 @@ func registerBookshelfRoutes(group *gin.RouterGroup, service *Service) {
 			if pageSize > 200 {
 				pageSize = 200
 			}
+			if page-1 > math.MaxInt/pageSize {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid page"})
+				return
+			}
 			offset := (page - 1) * pageSize
 			items, total, err = config.ListBookshelfHistoryPage(offset, pageSize)
 		} else {
@@ -1249,78 +1225,29 @@ func (s *Service) resolveURLSearch(ctx context.Context, rawURL string) (paginate
 
 func (s *Service) startDownloadTask(taskID string, req downloadRequest) {
 	go func() {
-		defer func() {
-			_ = s.reloadRuntime()
-		}()
-
-		s.Tasks.MarkLoadingChapters(taskID, req.Site, req.BookID)
-
-		target := strings.TrimSpace(strings.ToLower(req.Target))
-		skipExport := target == DownloadTaskTargetLocal || target == DownloadTaskTargetShelf
-
-		runtime := s.newTaskRuntime(taskID)
-		results, err := runtime.Download(context.Background(), req.Site, []model.BookRef{{
-			BookID: req.BookID,
-		}}, req.Formats, skipExport)
-		if err != nil {
-			s.Tasks.MarkFailed(taskID, err)
-			return
-		}
-		if len(results) == 0 {
-			s.Tasks.MarkFailed(taskID, fmt.Errorf("download returned no result"))
-			return
-		}
-
-		exported := make([]string, 0)
-		title := req.Title
-		coverURL := req.CoverURL
-		totalChapters := 0
-		cachedChapters := 0
-		for _, result := range results {
-			exported = append(exported, result.Exported...)
-			if result.Book == nil {
-				continue
-			}
-			if strings.TrimSpace(title) == "" {
-				title = result.Book.Title
-			}
-			if strings.TrimSpace(coverURL) == "" {
-				coverURL = strings.TrimSpace(result.Book.CoverURL)
-			}
-			if chCount := len(result.Book.Chapters); chCount > totalChapters {
-				totalChapters = chCount
-			}
-			for _, chapter := range result.Book.Chapters {
-				if chapter.Downloaded || strings.TrimSpace(chapter.Content) != "" {
-					cachedChapters++
-				}
-			}
-		}
-		if totalChapters > 0 {
-			if err := config.UpdateBookshelfCacheStats(req.Site, req.BookID, totalChapters, cachedChapters); err != nil {
-				fmt.Printf("warn: update bookshelf cache stats failed: %v\n", err)
-			}
-		}
-		s.Tasks.MarkCompleted(taskID, title, coverURL, exported)
-	}()
-}
-
-func (s *Service) startExportTask(taskID string, req downloadRequest) {
-	go func() {
-		defer func() {
-			_ = s.reloadRuntime()
-		}()
+		defer s.resetContentCache()
 
 		s.Tasks.MarkLoadingChapters(taskID, req.Site, req.BookID)
 
 		runtime := s.newTaskRuntime(taskID)
-		result, err := s.runExportTask(taskID, runtime, req)
+		var result webExportResult
+		var err error
+		if req.Target == DownloadTaskTargetExport || req.Target == DownloadTaskTargetBrowser {
+			result, err = s.runExportTask(taskID, runtime, req)
+			if err == nil && len(result.Exported) == 0 {
+				err = fmt.Errorf("export returned no result")
+			}
+		} else {
+			result, err = downloadBook(runtime, req, true)
+			if req.Title != "" {
+				result.Title = req.Title
+			}
+			if req.CoverURL != "" {
+				result.CoverURL = req.CoverURL
+			}
+		}
 		if err != nil {
 			s.Tasks.MarkFailed(taskID, err)
-			return
-		}
-		if len(result.Exported) == 0 {
-			s.Tasks.MarkFailed(taskID, fmt.Errorf("export returned no result"))
 			return
 		}
 		if result.TotalChapters > 0 {
@@ -1344,100 +1271,44 @@ type webExportResult struct {
 // and finally falls back to whatever is already cached so transient site
 // failures do not make a previously downloaded book impossible to export.
 func (s *Service) runExportTask(taskID string, runtime *app.Runtime, req downloadRequest) (webExportResult, error) {
-	ref := model.BookRef{BookID: req.BookID}
-
-	if book, ok := localBookReadyForExport(runtime, req.Site, req.BookID); ok {
-		s.Tasks.MarkExporting(taskID, len(book.Chapters), len(book.Chapters))
-		exported, err := runtime.Export(req.Site, []model.BookRef{ref}, "", req.Formats)
-		if err == nil {
-			return exportResultFromBook(book, exported), nil
+	book, _, loadErr := runtime.Library.LoadBook(req.Site, req.BookID, "")
+	if loadErr != nil || len(book.Chapters) == 0 {
+		return downloadBook(runtime, req, false)
+	}
+	result := exportResultFromBook(book, nil)
+	if result.CachedChapters < result.TotalChapters {
+		refreshed, err := downloadBook(runtime, req, false)
+		if err == nil || result.CachedChapters == 0 {
+			return refreshed, err
 		}
 	}
-
-	results, err := runtime.Download(context.Background(), req.Site, []model.BookRef{ref}, req.Formats, false)
-	if err == nil {
-		if len(results) == 0 {
-			return webExportResult{}, fmt.Errorf("export returned no result")
-		}
-		return exportResultFromDownloadResults(results), nil
-	}
-
-	if book, ok := localBookReadyForExport(runtime, req.Site, req.BookID); ok {
-		s.Tasks.MarkExporting(taskID, len(book.Chapters), len(book.Chapters))
-	}
-	if exported, localErr := runtime.Export(req.Site, []model.BookRef{ref}, "", req.Formats); localErr == nil {
-		return s.exportResultFromLibrary(runtime, req.Site, req.BookID, exported), nil
-	}
-
-	return webExportResult{}, err
+	s.Tasks.MarkExporting(taskID, result.CachedChapters, result.TotalChapters)
+	cfg := runtime.Config.ResolveSiteConfig(req.Site).General
+	paths, err := runtime.Exporter.Export(book, req.Site, cfg.Output, cfg.OutputDir, req.Formats)
+	result.Exported = paths
+	return result, err
 }
 
-func localBookReadyForExport(runtime *app.Runtime, siteKey, bookID string) (*model.Book, bool) {
-	if runtime == nil || runtime.Library == nil {
-		return nil, false
+func downloadBook(runtime *app.Runtime, req downloadRequest, skipExport bool) (webExportResult, error) {
+	results, err := runtime.Download(context.Background(), req.Site, []model.BookRef{{BookID: req.BookID}}, req.Formats, skipExport)
+	if err != nil {
+		return webExportResult{}, err
 	}
-	book, _, err := runtime.Library.LoadBook(siteKey, bookID, "")
-	if err != nil || book == nil || len(book.Chapters) == 0 {
-		return nil, false
+	if len(results) == 0 || results[0].Book == nil {
+		return webExportResult{}, fmt.Errorf("download returned no result")
 	}
-	for _, chapter := range book.Chapters {
-		if strings.TrimSpace(chapter.Content) == "" {
-			return nil, false
-		}
-	}
-	return book, true
-}
-
-func exportResultFromDownloadResults(results []app.DownloadResult) webExportResult {
-	result := webExportResult{}
-	for _, item := range results {
-		result.Exported = append(result.Exported, item.Exported...)
-		if item.Book == nil {
-			continue
-		}
-		result = mergeWebExportBookStats(result, item.Book)
-	}
-	return result
+	return exportResultFromBook(results[0].Book, results[0].Exported), nil
 }
 
 func exportResultFromBook(book *model.Book, exported []string) webExportResult {
-	result := webExportResult{Exported: exported}
-	return mergeWebExportBookStats(result, book)
-}
-
-func (s *Service) exportResultFromLibrary(runtime *app.Runtime, siteKey, bookID string, exported []string) webExportResult {
-	result := webExportResult{Exported: exported}
-	if runtime == nil || runtime.Library == nil {
-		return result
+	result := webExportResult{
+		Title: book.Title, CoverURL: strings.TrimSpace(book.CoverURL),
+		TotalChapters: len(book.Chapters), Exported: exported,
 	}
-	book, _, err := runtime.Library.LoadBook(siteKey, bookID, "")
-	if err != nil {
-		return result
-	}
-	return mergeWebExportBookStats(result, book)
-}
-
-func mergeWebExportBookStats(result webExportResult, book *model.Book) webExportResult {
-	if book == nil {
-		return result
-	}
-	if strings.TrimSpace(result.Title) == "" {
-		result.Title = book.Title
-	}
-	if strings.TrimSpace(result.CoverURL) == "" {
-		result.CoverURL = strings.TrimSpace(book.CoverURL)
-	}
-	if len(book.Chapters) > result.TotalChapters {
-		result.TotalChapters = len(book.Chapters)
-	}
-	cached := 0
-	for _, chapter := range book.Chapters {
-		if chapter.Downloaded || strings.TrimSpace(chapter.Content) != "" {
-			cached++
+	for _, ch := range book.Chapters {
+		if strings.TrimSpace(ch.Content) != "" {
+			result.CachedChapters++
 		}
-	}
-	if cached > result.CachedChapters {
-		result.CachedChapters = cached
 	}
 	return result
 }
@@ -1460,29 +1331,11 @@ func (s *Service) bookCachedStatus(siteKey, bookID string) (bool, error) {
 	return s.Runtime.Library.BookCached(siteKey, bookID)
 }
 
-func (s *Service) localBookDetail(siteKey, bookID string) (*model.Book, error) {
-	if s.Runtime == nil || s.Runtime.Library == nil {
-		return nil, fmt.Errorf("local library is not available")
-	}
-	book, _, err := s.Runtime.Library.LoadBook(siteKey, bookID, "")
-	if err != nil {
-		return nil, err
-	}
-	resolved := s.Config.ResolveSiteConfig(siteKey)
-	return textconv.NormalizeBookLocale(book, resolved.General.LocaleStyle), nil
-}
-
 func (s *Service) bookDetail(ctx context.Context, siteKey, bookID string) (*model.Book, error) {
-	cacheKey := detailCacheKey(siteKey, bookID)
-	if cached, ok := s.contentCache().getBook(cacheKey); ok {
-		return cached, nil
-	}
-	if book, err, shared := s.contentCache().joinBook(cacheKey); shared {
-		return book, err
-	}
-	book, err := s.fetchBookDetail(ctx, siteKey, bookID)
-	s.contentCache().finishBook(cacheKey, book, err, webBookDetailCacheTTL)
-	return book, err
+	book, err := s.contentCache().books.load(ctx, contentKey{site: siteKey, book: bookID}, webBookDetailCacheTTL, func() (*model.Book, error) {
+		return s.fetchBookDetail(ctx, siteKey, bookID)
+	})
+	return book.Clone(), err
 }
 
 func (s *Service) fetchBookDetail(ctx context.Context, siteKey, bookID string) (*model.Book, error) {
@@ -1510,16 +1363,10 @@ func (s *Service) fetchBookDetail(ctx context.Context, siteKey, bookID string) (
 }
 
 func (s *Service) chapterContent(ctx context.Context, siteKey, bookID string, chapter model.Chapter) (model.Chapter, error) {
-	cacheKey := chapterCacheKey(siteKey, bookID, chapter)
-	if cached, ok := s.contentCache().getChapter(cacheKey); ok {
-		return cached, nil
-	}
-	if loaded, err, shared := s.contentCache().joinChapter(cacheKey); shared {
-		return loaded, err
-	}
-	loaded, err := s.fetchChapterContent(ctx, siteKey, bookID, chapter)
-	s.contentCache().finishChapter(cacheKey, loaded, err, webChapterContentCacheTTL)
-	return loaded, err
+	key := contentKey{siteKey, bookID, chapter.ID, chapter.URL, chapter.Title}
+	return s.contentCache().chapters.load(ctx, key, webChapterContentCacheTTL, func() (model.Chapter, error) {
+		return s.fetchChapterContent(ctx, siteKey, bookID, chapter)
+	})
 }
 
 func (s *Service) fetchChapterContent(ctx context.Context, siteKey, bookID string, chapter model.Chapter) (model.Chapter, error) {
@@ -1545,160 +1392,13 @@ func (s *Service) lookupChapterInLibrary(siteKey, bookID string, chapter model.C
 	if s.Runtime == nil || s.Runtime.Library == nil {
 		return model.Chapter{}, false
 	}
-	if strings.TrimSpace(siteKey) == "" || strings.TrimSpace(bookID) == "" {
-		return model.Chapter{}, false
-	}
-	state, err := s.Runtime.Library.LoadBookState(siteKey, bookID, "")
-	if err != nil || state == nil || state.Book == nil {
-		return model.Chapter{}, false
-	}
-	if chapter.ID != "" {
-		if cached, ok := state.ChapterByID[chapter.ID]; ok && strings.TrimSpace(cached.Content) != "" {
-			return cached, true
-		}
-	}
-	for _, candidate := range state.Book.Chapters {
-		if strings.TrimSpace(candidate.Content) == "" {
-			continue
-		}
-		if chapter.URL != "" && candidate.URL == chapter.URL {
-			return candidate, true
-		}
-		if chapter.ID != "" && candidate.ID == chapter.ID {
-			return candidate, true
-		}
-		if chapter.Title != "" && candidate.Title == chapter.Title {
-			return candidate, true
-		}
-	}
-	return model.Chapter{}, false
+	cached, err := s.Runtime.Library.LookupChapter(siteKey, bookID, chapter)
+	return cached, err == nil
 }
 
 func normalizeChapterForWeb(chapter model.Chapter, localeStyle string) model.Chapter {
 	chapter.Content = textconv.NormalizeParagraphs(textconv.CleanAdContent(chapter.Content))
-	style := strings.ToLower(strings.TrimSpace(localeStyle))
-	if style == "" || style == "original" || style == "traditional" {
-		return chapter
-	}
-	if style != "simplified" && style != "zh_cn" && style != "zh-cn" && style != "zh-hans" {
-		return chapter
-	}
-	chapter.Title = textconv.ToSimplified(chapter.Title)
-	chapter.Content = textconv.ToSimplified(chapter.Content)
-	chapter.Volume = textconv.ToSimplified(chapter.Volume)
-	return chapter
-}
-
-func (c *webContentCache) getBook(key string) (*model.Book, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cached, ok := c.books[key]
-	if !ok {
-		return nil, false
-	}
-	if time.Now().After(cached.expiresAt) {
-		delete(c.books, key)
-		return nil, false
-	}
-	return cached.book.Clone(), true
-}
-
-func (c *webContentCache) joinBook(key string) (*model.Book, error, bool) {
-	c.mu.Lock()
-	if call, ok := c.bookCalls[key]; ok {
-		c.mu.Unlock()
-		<-call.done
-		if call.book == nil {
-			return nil, call.err, true
-		}
-		return call.book.Clone(), call.err, true
-	}
-	c.bookCalls[key] = &bookDetailCall{done: make(chan struct{})}
-	c.mu.Unlock()
-	return nil, nil, false
-}
-
-func (c *webContentCache) finishBook(key string, book *model.Book, err error, ttl time.Duration) {
-	c.mu.Lock()
-	call := c.bookCalls[key]
-	if call != nil {
-		if book != nil {
-			call.book = book.Clone()
-		}
-		call.err = err
-		delete(c.bookCalls, key)
-	}
-	if err == nil && book != nil && ttl > 0 {
-		c.books[key] = cachedBookDetail{
-			book:      book.Clone(),
-			expiresAt: time.Now().Add(ttl),
-		}
-	}
-	c.mu.Unlock()
-	if call != nil {
-		close(call.done)
-	}
-}
-
-func (c *webContentCache) getChapter(key string) (model.Chapter, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cached, ok := c.chapters[key]
-	if !ok {
-		return model.Chapter{}, false
-	}
-	if time.Now().After(cached.expiresAt) {
-		delete(c.chapters, key)
-		return model.Chapter{}, false
-	}
-	return cached.chapter, true
-}
-
-func (c *webContentCache) joinChapter(key string) (model.Chapter, error, bool) {
-	c.mu.Lock()
-	if call, ok := c.chapterCalls[key]; ok {
-		c.mu.Unlock()
-		<-call.done
-		return call.chapter, call.err, true
-	}
-	c.chapterCalls[key] = &chapterContentCall{done: make(chan struct{})}
-	c.mu.Unlock()
-	return model.Chapter{}, nil, false
-}
-
-func (c *webContentCache) finishChapter(key string, chapter model.Chapter, err error, ttl time.Duration) {
-	c.mu.Lock()
-	call := c.chapterCalls[key]
-	if call != nil {
-		call.chapter = chapter
-		call.err = err
-		delete(c.chapterCalls, key)
-	}
-	if err == nil && strings.TrimSpace(chapter.Content) != "" && ttl > 0 {
-		c.chapters[key] = cachedChapterContent{
-			chapter:   chapter,
-			expiresAt: time.Now().Add(ttl),
-		}
-	}
-	c.mu.Unlock()
-	if call != nil {
-		close(call.done)
-	}
-}
-
-func detailCacheKey(siteKey, bookID string) string {
-	return strings.TrimSpace(siteKey) + "/" + strings.TrimSpace(bookID)
-}
-
-func chapterCacheKey(siteKey, bookID string, chapter model.Chapter) string {
-	chapterID := strings.TrimSpace(chapter.ID)
-	if chapterID == "" {
-		chapterID = strings.TrimSpace(chapter.URL)
-	}
-	if chapterID == "" {
-		chapterID = strings.TrimSpace(chapter.Title)
-	}
-	return detailCacheKey(siteKey, bookID) + "/" + chapterID
+	return textconv.NormalizeChapterLocale(chapter, localeStyle)
 }
 
 type taskReporter struct {
@@ -1739,27 +1439,6 @@ func openBrowser(url string) error {
 	default:
 		return exec.Command("xdg-open", url).Start()
 	}
-}
-
-func normalizeSites(items []string) []string {
-	if len(items) == 0 {
-		return nil
-	}
-
-	seen := make(map[string]struct{}, len(items))
-	sites := make([]string, 0, len(items))
-	for _, item := range items {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-		if _, ok := seen[item]; ok {
-			continue
-		}
-		seen[item] = struct{}{}
-		sites = append(sites, item)
-	}
-	return sites
 }
 
 func searchableSourceDescriptors(items []site.SiteDescriptor) []site.SiteDescriptor {
@@ -1810,18 +1489,6 @@ func (s *Service) hasSource(siteKey string) bool {
 		}
 	}
 	return false
-}
-
-func (s *Service) setSourceTags(siteKey string, tags []string) {
-	setDescriptorTags := func(items []site.SiteDescriptor) {
-		for idx := range items {
-			if strings.EqualFold(items[idx].Key, siteKey) {
-				items[idx].Tags = append([]string(nil), tags...)
-			}
-		}
-	}
-	setDescriptorTags(s.AllSources)
-	setDescriptorTags(s.DefaultSources)
 }
 
 // defaultAvailableDescriptors keeps only the descriptors whose key is in the
@@ -1885,38 +1552,18 @@ func filterAllowedSites(items []string, allowed map[string]struct{}) []string {
 	return filtered
 }
 
-func containsSite(items []string, target string) bool {
-	target = strings.TrimSpace(strings.ToLower(target))
-	if target == "" {
-		return false
-	}
-	for _, item := range items {
-		if strings.TrimSpace(strings.ToLower(item)) == target {
-			return true
-		}
-	}
-	return false
-}
-
 func paginateSearchResponse(response app.HybridSearchResponse, page, pageSize int) paginatedSearchResponse {
 	page = clampPositive(page, 1)
 	pageSize = clampPositive(pageSize, defaultWebPageSize)
 
-	offset := (page - 1) * pageSize
 	total := len(response.Results)
-	if offset > total {
-		offset = total
+	offset := total
+	if page-1 <= total/pageSize {
+		offset = (page - 1) * pageSize
 	}
-	end := offset + pageSize
-	if end > total {
-		end = total
-	}
-	hasNext := total > end
-	pageResults := make([]app.HybridSearchResult, 0, end-offset)
-	if offset < end {
-		pageResults = append(pageResults, response.Results[offset:end]...)
-	}
-	response.Results = pageResults
+	end := offset + min(pageSize, total-offset)
+	hasNext := end < total
+	response.Results = append([]app.HybridSearchResult{}, response.Results[offset:end]...)
 
 	return paginatedSearchResponse{
 		HybridSearchResponse: response,
@@ -1933,45 +1580,19 @@ func paginateBookDetail(book *model.Book, page, pageSize int) bookDetailResponse
 	if book == nil {
 		return bookDetailResponse{}
 	}
-	page = clampPositive(page, 1)
-	pageSize = clampPositive(pageSize, defaultWebChapterPageSize)
-	if pageSize > maxWebChapterPageSize {
-		pageSize = maxWebChapterPageSize
-	}
+	size := min(clampPositive(pageSize, defaultWebChapterPageSize), maxWebChapterPageSize)
+	info := chapterPage(len(book.Chapters), page, size)
+	offset := (info.Page - 1) * size
+	paged := *book
+	paged.Tags = slices.Clone(book.Tags)
+	paged.Chapters = append([]model.Chapter(nil), book.Chapters[offset:min(offset+size, info.Total)]...)
+	return bookDetailResponse{paged, info}
+}
 
-	total := len(book.Chapters)
-	totalPages := 1
-	if total > 0 {
-		totalPages = (total + pageSize - 1) / pageSize
-	}
-	if page > totalPages {
-		page = totalPages
-	}
-	offset := (page - 1) * pageSize
-	if offset > total {
-		offset = total
-	}
-	end := offset + pageSize
-	if end > total {
-		end = total
-	}
-
-	pagedBook := book.Clone()
-	if offset < end {
-		pagedBook.Chapters = append([]model.Chapter(nil), book.Chapters[offset:end]...)
-	} else {
-		pagedBook.Chapters = nil
-	}
-	return bookDetailResponse{
-		Book: *pagedBook,
-		ChapterPage: chapterPageResponse{
-			Page:     page,
-			PageSize: pageSize,
-			Total:    total,
-			HasPrev:  offset > 0,
-			HasNext:  total > end,
-		},
-	}
+func chapterPage(total, page, size int) chapterPageResponse {
+	pages := 1 + max(total-1, 0)/size
+	page = min(max(page, 1), pages)
+	return chapterPageResponse{Page: page, PageSize: size, Total: total, HasPrev: page > 1, HasNext: page < pages}
 }
 
 func queryPositiveInt(c *gin.Context, key string, fallback int) int {
@@ -2008,33 +1629,20 @@ func clampPositive(value, fallback int) int {
 	return fallback
 }
 
-func maxInt(left, right int) int {
-	if left > right {
-		return left
-	}
-	return right
-}
-
 func searchTimeoutForSites(sites []string) time.Duration {
 	timeout := 12 * time.Second
 	for _, site := range sites {
 		switch strings.ToLower(strings.TrimSpace(site)) {
 		case "esjzone":
-			timeout = maxDuration(timeout, 50*time.Second)
+			timeout = max(timeout, 50*time.Second)
 		case "fanqienovel":
-			timeout = maxDuration(timeout, 60*time.Second)
-		case "n8novel":
-			timeout = maxDuration(timeout, 45*time.Second)
-		case "tongrenshe":
-			timeout = maxDuration(timeout, 45*time.Second)
-		case "tianyabooks":
-			timeout = maxDuration(timeout, 3*time.Minute)
-		case "biquge5", "piaotia", "qbtr":
-			timeout = maxDuration(timeout, 45*time.Second)
-		case "linovelib":
-			timeout = maxDuration(timeout, 3*time.Minute)
+			timeout = max(timeout, 60*time.Second)
+		case "n8novel", "tongrenshe", "biquge5", "piaotia", "qbtr":
+			timeout = max(timeout, 45*time.Second)
+		case "tianyabooks", "linovelib":
+			timeout = max(timeout, 3*time.Minute)
 		case "aaatxt":
-			timeout = maxDuration(timeout, 90*time.Second)
+			timeout = max(timeout, 90*time.Second)
 		}
 	}
 	return timeout
@@ -2064,13 +1672,6 @@ func hideWebSource(siteKey string) bool {
 	default:
 		return false
 	}
-}
-
-func maxDuration(left, right time.Duration) time.Duration {
-	if left > right {
-		return left
-	}
-	return right
 }
 
 // sourceSpeedRequest is the body for /api/sources/speedtest. All fields are
@@ -2204,7 +1805,7 @@ func (s *Service) runSourceSpeedTest(parent context.Context, req sourceSpeedRequ
 	}
 
 	allowed := descriptorKeySet(s.AllSources)
-	sites := normalizeSites(req.Sites)
+	sites := app.NormalizeSiteKeys(req.Sites)
 	if len(sites) > 0 {
 		sites = filterAllowedSites(sites, allowed)
 	}

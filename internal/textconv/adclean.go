@@ -29,7 +29,7 @@ var adMarkers = []string{
 
 var adURLPrefixes = []string{"http://", "https://", "www."}
 var adTrailingSlogans = []string{"更多精彩", "更多彩"}
-var adLeadPhrases = []string{"最新", "寻回", "找回"}
+var adSuffixes = append([]string{"最新", "寻回", "找回"}, adMarkers...)
 var adEmailLeads = []string{
 	"地址发布邮箱", "地址發布郵箱", "联系邮箱", "聯繫郵箱",
 	"发布邮箱", "發布郵箱", "电子邮箱", "電子郵箱",
@@ -91,14 +91,29 @@ func CleanAdContent(content string) string {
 // advertisement marker is kept while the advertisement suffix is discarded.
 func CleanAdLine(line string) string {
 	scan := compactAdLine(line)
-	line = removeAdEmailSpans(line, scan)
-	line = removeInlineDecoratedAdMarkers(line)
-	line = trimDanglingAdDecorationSuffix(line)
+	if strings.Contains(scan.value, "@") {
+		if cleaned := removeAdEmailSpans(line, scan); cleaned != line {
+			line = cleaned
+			scan = compactAdLine(line)
+		}
+	}
+	for {
+		start, end, ok := inlineDecoratedAdMarkerRange(line, scan)
+		if !ok {
+			break
+		}
+		prefix := strings.TrimRightFunc(line[:start], isIgnoredAdRune)
+		suffix := strings.TrimLeftFunc(line[end:], isIgnoredAdRune)
+		line = strings.TrimSpace(prefix + suffix)
+		scan = compactAdLine(line)
+	}
+	if cleaned := trimDanglingAdDecorationSuffix(line); cleaned != line {
+		line = cleaned
+		scan = compactAdLine(line)
+	}
 	if strings.TrimSpace(line) == "" {
 		return ""
 	}
-
-	scan = compactAdLine(line)
 	start := adMarkerOffset(scan)
 	if urlStart := adURLStart(scan); urlStart >= 0 && (start < 0 || urlStart < start) {
 		start = urlStart
@@ -125,8 +140,7 @@ func trimAdLeadSuffix(prefix string) string {
 		return prefix
 	}
 	start := -1
-	for _, phrase := range append(adLeadPhrases, adMarkers...) {
-		compactPhrase := compactAdLine(phrase).value
+	for _, compactPhrase := range adSuffixes {
 		if compactPhrase == "" || !strings.HasSuffix(scan.value, compactPhrase) {
 			continue
 		}
@@ -166,6 +180,25 @@ func compactAdLine(value string) compactAdText {
 	obfuscated := false
 
 	for index, original := range value {
+		// Unified ideographs in this block have no case, width or NFD
+		// mapping. Keep the original UTF-8 byte positions for ad removal.
+		if original >= 0x4e00 && original <= 0x9fff || original == '。' {
+			builder.WriteRune(original)
+			offsets = append(offsets, index, index, index)
+			continue
+		}
+		if original < utf8.RuneSelf {
+			r := unicode.ToLower(original)
+			ignored := isIgnoredAdRune(r)
+			if r != original || ignored && !unicode.IsSpace(r) {
+				obfuscated = true
+			}
+			if !ignored {
+				builder.WriteByte(byte(r))
+				offsets = append(offsets, index)
+			}
+			continue
+		}
 		folded := width.Fold.String(string(original))
 		if folded != string(original) {
 			obfuscated = true
@@ -275,30 +308,13 @@ func isIgnoredAdRune(value rune) bool {
 	return strings.ContainsRune("?？、·•‧∙…`´‘’ʹ゛゜\\｜", value)
 }
 
-func removeInlineDecoratedAdMarkers(line string) string {
-	for {
-		scan := compactAdLine(line)
-		start, end, ok := inlineDecoratedAdMarkerRange(line, scan)
-		if !ok {
-			return line
-		}
-		prefix := strings.TrimRightFunc(line[:start], isIgnoredAdRune)
-		suffix := strings.TrimLeftFunc(line[end:], isIgnoredAdRune)
-		line = strings.TrimSpace(prefix + suffix)
-	}
-}
-
 func inlineDecoratedAdMarkerRange(line string, scan compactAdText) (int, int, bool) {
 	if scan.value == "" {
 		return 0, 0, false
 	}
 	bestStart := -1
 	bestEnd := -1
-	for _, marker := range adMarkers {
-		compactMarker := compactAdLine(marker).value
-		if compactMarker == "" {
-			continue
-		}
+	for _, compactMarker := range adMarkers {
 		index := strings.Index(scan.value, compactMarker)
 		if index < 0 || !containsLetterOrDigit(scan.value[:index]) {
 			continue
@@ -422,8 +438,7 @@ func nextRuneOffset(line string, start int) int {
 func adEmailLeadStart(scan compactAdText, emailStart int) int {
 	prefix := scan.value[:emailStart]
 	start := -1
-	for _, lead := range adEmailLeads {
-		compactLead := compactAdLine(lead).value
+	for _, compactLead := range adEmailLeads {
 		if compactLead == "" || !strings.HasSuffix(prefix, compactLead) {
 			continue
 		}
@@ -441,11 +456,7 @@ func adMarkerOffset(scan compactAdText) int {
 		return -1
 	}
 	offset := -1
-	for _, marker := range adMarkers {
-		compactMarker := compactAdLine(marker).value
-		if compactMarker == "" {
-			continue
-		}
+	for _, compactMarker := range adMarkers {
 		index := strings.Index(scan.value, compactMarker)
 		if index < 0 {
 			continue
@@ -550,9 +561,6 @@ func containsLetterOrDigit(value string) bool {
 }
 
 func lastRune(value string) rune {
-	var last rune
-	for _, current := range value {
-		last = current
-	}
+	last, _ := utf8.DecodeLastRuneInString(value)
 	return last
 }

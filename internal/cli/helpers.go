@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spf13/cobra"
-
 	"github.com/guohuiyuan/go-novel-dl/internal/app"
 	"github.com/guohuiyuan/go-novel-dl/internal/model"
 	"github.com/guohuiyuan/go-novel-dl/internal/progress"
@@ -65,26 +63,6 @@ func ensureSingleURL(args []string) (string, error) {
 	return args[0], nil
 }
 
-func normalizeSites(items []string) []string {
-	if len(items) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(items))
-	result := make([]string, 0, len(items))
-	for _, item := range items {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-		if _, ok := seen[item]; ok {
-			continue
-		}
-		seen[item] = struct{}{}
-		result = append(result, item)
-	}
-	return result
-}
-
 func withTimeout(parent context.Context, timeoutSeconds float64) (context.Context, context.CancelFunc) {
 	if timeoutSeconds <= 0 {
 		return context.WithCancel(parent)
@@ -97,25 +75,13 @@ func searchTimeoutSecondsForSites(sites []string) float64 {
 	for _, siteKey := range sites {
 		switch strings.ToLower(strings.TrimSpace(siteKey)) {
 		case "aaatxt":
-			if timeout < 90 {
-				timeout = 90
-			}
+			timeout = max(timeout, 90)
 		case "tongrenshe", "n8novel", "biquge345", "biquge5", "piaotia", "qbtr":
-			if timeout < 45 {
-				timeout = 45
-			}
-		case "tianyabooks":
-			if timeout < 180 {
-				timeout = 180
-			}
+			timeout = max(timeout, 45)
+		case "tianyabooks", "linovelib":
+			timeout = max(timeout, 180)
 		case "esjzone":
-			if timeout < 50 {
-				timeout = 50
-			}
-		case "linovelib":
-			if timeout < 180 {
-				timeout = 180
-			}
+			timeout = max(timeout, 50)
 		}
 	}
 	return timeout
@@ -127,14 +93,6 @@ func detailTimeoutForSiteKey(siteKey string) time.Duration {
 		timeout = 25
 	}
 	return time.Duration(timeout * float64(time.Second))
-}
-
-func requireSite(cmd *cobra.Command, site string) error {
-	if strings.TrimSpace(site) == "" {
-		return fmt.Errorf("当前操作必须指定 --site")
-	}
-	_ = cmd
-	return nil
 }
 
 func interactiveSites(runtime *app.Runtime) []string {

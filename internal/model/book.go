@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 type BookRef struct {
 	BookID    string   `json:"book_id"`
@@ -53,17 +56,7 @@ func (b *Book) Clone() *Book {
 	}
 
 	clone := *b
-	clone.Tags = cloneStrings(b.Tags)
-	clone.Chapters = make([]Chapter, len(b.Chapters))
-	copy(clone.Chapters, b.Chapters)
+	clone.Tags = slices.Clone(b.Tags)
+	clone.Chapters = slices.Clone(b.Chapters)
 	return &clone
-}
-
-func cloneStrings(items []string) []string {
-	if len(items) == 0 {
-		return nil
-	}
-	cloned := make([]string, len(items))
-	copy(cloned, items)
-	return cloned
 }

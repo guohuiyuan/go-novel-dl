@@ -603,39 +603,18 @@ func DeleteBookshelfItem(id uint) error {
 		return err
 	}
 	if entry.Kind == BookshelfItemKindFolder {
-		descendants, err := collectDescendants(db, entry.ID)
-		if err != nil {
-			return err
-		}
-		descIDs := make([]uint, 0, len(descendants))
-		for _, d := range descendants {
-			descIDs = append(descIDs, d)
-		}
+		// UNION also terminates for a malformed cycle in a legacy shelf.
+		const subtree = `WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM bookshelf_items WHERE id = ?
+            UNION SELECT b.id FROM bookshelf_items b JOIN subtree s ON b.parent_id = s.id
+        ) `
 		return db.Transaction(func(tx *gorm.DB) error {
-			if len(descIDs) > 0 {
-				var rows []bookshelfItem
-				if err := tx.Where("id IN ?", descIDs).Find(&rows).Error; err != nil {
-					return err
-				}
-				toDelete := make([]uint, 0, len(rows))
-				for _, row := range rows {
-					if row.Kind == BookshelfItemKindBook && row.LastReadAt != nil {
-						row.Implicit = true
-						row.ParentID = nil
-						if err := tx.Save(&row).Error; err != nil {
-							return err
-						}
-						continue
-					}
-					toDelete = append(toDelete, row.ID)
-				}
-				if len(toDelete) > 0 {
-					if err := tx.Where("id IN ?", toDelete).Delete(&bookshelfItem{}).Error; err != nil {
-						return err
-					}
-				}
+			if err := tx.Exec(subtree+`UPDATE bookshelf_items
+                SET implicit = 1, parent_id = NULL, updated_at = ?
+                WHERE id IN (SELECT id FROM subtree) AND kind = ? AND last_read_at IS NOT NULL`, entry.ID, time.Now().UTC(), BookshelfItemKindBook).Error; err != nil {
+				return err
 			}
-			return tx.Where("id = ?", entry.ID).Delete(&bookshelfItem{}).Error
+			return tx.Exec(subtree+"DELETE FROM bookshelf_items WHERE id IN (SELECT id FROM subtree)", entry.ID).Error
 		})
 	}
 	if entry.LastReadAt != nil {
@@ -854,37 +833,6 @@ func requireFolderParent(db *gorm.DB, parentID uint) error {
 		return fmt.Errorf("parent must be a folder")
 	}
 	return nil
-}
-
-func ensureNotInSubtree(db *gorm.DB, rootID, candidateID uint) error {
-	descendants, err := collectDescendants(db, rootID)
-	if err != nil {
-		return err
-	}
-	for _, id := range descendants {
-		if id == candidateID {
-			return fmt.Errorf("cannot move a folder into its own descendant")
-		}
-	}
-	return nil
-}
-
-func collectDescendants(db *gorm.DB, rootID uint) ([]uint, error) {
-	queue := []uint{rootID}
-	descendants := make([]uint, 0, 8)
-	for len(queue) > 0 {
-		current := queue
-		queue = nil
-		var rows []bookshelfItem
-		if err := db.Select("id").Where("parent_id IN ?", current).Find(&rows).Error; err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			descendants = append(descendants, row.ID)
-			queue = append(queue, row.ID)
-		}
-	}
-	return descendants, nil
 }
 
 func toBookshelfItem(entry bookshelfItem) BookshelfItem {

@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
+	"github.com/guohuiyuan/go-novel-dl/internal/fileutil"
 	"github.com/guohuiyuan/go-novel-dl/internal/model"
 )
 
@@ -28,12 +31,6 @@ type BookSummary struct {
 	ChapterCount int
 }
 
-type BookState struct {
-	Book        *model.Book
-	Stage       string
-	ChapterByID map[string]model.Chapter
-}
-
 type PipelineState struct {
 	LatestStage string            `json:"latest_stage"`
 	Stages      []string          `json:"stages"`
@@ -45,12 +42,15 @@ type Library struct {
 	baseDir string
 }
 
-type chapterDB interface {
-	AutoMigrate(dst ...any) error
-	ClearChapters() error
-	UpsertChapters(rows []chapterRow) error
-	ListChapters() ([]chapterRow, error)
-	Close() error
+// Web tasks construct separate Library instances for the same directory.
+// Stripe locks by book to serialize a stage update across its three files
+// without retaining one mutex per downloaded book.
+var bookLocks [64]sync.RWMutex
+var bookSeed = maphash.MakeSeed()
+
+func (l *Library) bookLock(site, bookID string) *sync.RWMutex {
+	key := strings.ToLower(l.bookDir(site, bookID))
+	return &bookLocks[maphash.String(bookSeed, key)%uint64(len(bookLocks))]
 }
 
 type bookInfo struct {
@@ -70,11 +70,11 @@ type bookInfo struct {
 type chapterRow struct {
 	ID         uint   `gorm:"primaryKey"`
 	ChapterID  string `gorm:"index:idx_chapter_unique,unique"`
-	Title      string
+	Title      string `gorm:"index:idx_chapter_title"`
 	Content    string `gorm:"type:text"`
-	URL        string
+	URL        string `gorm:"index:idx_chapter_url"`
 	Volume     string
-	OrderIndex int `gorm:"index:idx_chapter_unique,unique"`
+	OrderIndex int `gorm:"index:idx_chapter_unique,unique;index:idx_chapter_order"`
 	Downloaded bool
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
@@ -99,16 +99,16 @@ func (l *Library) SaveBookStage(site, stage string, book *model.Book) error {
 	if site == "" {
 		site = book.Site
 	}
-	if site == "" {
-		return fmt.Errorf("site is required")
-	}
-	if book.ID == "" {
-		return fmt.Errorf("book id is required")
+	if !validKey(site) || !validKey(book.ID) {
+		return fmt.Errorf("invalid site or book id")
 	}
 	if stage == "" {
 		stage = "raw"
 	}
 
+	lock := l.bookLock(site, book.ID)
+	lock.Lock()
+	defer lock.Unlock()
 	bookDir := l.bookDir(site, book.ID)
 	if err := os.MkdirAll(bookDir, 0o755); err != nil {
 		return err
@@ -128,104 +128,163 @@ func (l *Library) SaveBookStage(site, stage string, book *model.Book) error {
 		ChapterCount: len(book.Chapters),
 	}
 
-	if err := writeJSON(l.infoPath(site, book.ID, stage), meta); err != nil {
+	state, err := l.LoadPipeline(site, book.ID)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// Reject invalid timestamps before mutating the existing chapter table.
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
 		return err
 	}
 	if err := l.writeChaptersSQLite(site, book.ID, stage, book.Chapters); err != nil {
 		return err
 	}
-
-	state, err := l.LoadPipeline(site, book.ID)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := fileutil.Replace(l.infoPath(site, book.ID, stage), func(w io.Writer) error {
+		_, err := w.Write(data)
 		return err
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		state = PipelineState{}
+	}); err != nil {
+		return err
 	}
 	state.LatestStage = stage
 	state.UpdatedAt = time.Now().UTC()
-	state.Stages = appendUnique(state.Stages, stage)
-	if err := writeJSON(l.pipelinePath(site, book.ID), state); err != nil {
-		return err
+	if !slices.Contains(state.Stages, stage) {
+		state.Stages = append(state.Stages, stage)
 	}
-
-	return nil
+	return writeJSON(l.pipelinePath(site, book.ID), state)
 }
 
-// BookCached 判断服务器本地是否已缓存该书。
-// 只查书籍目录下的元数据文件（book_info.*.json），不读取章节，适合轻量状态查询。
+// A metadata file alone can survive a chapters-only cleanup.
 func (l *Library) BookCached(site, bookID string) (bool, error) {
-	if site == "" || bookID == "" {
+	lock := l.bookLock(site, bookID)
+	lock.RLock()
+	defer lock.RUnlock()
+	if !validKey(site) || !validKey(bookID) {
 		return false, nil
 	}
-	entries, err := os.ReadDir(l.bookDir(site, bookID))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.IsDir() && strings.HasPrefix(name, "book_info.") && strings.HasSuffix(name, ".json") {
-			return true, nil
+	stage, err := l.LatestStage(site, bookID)
+	if err == nil {
+		if _, err = os.Stat(l.infoPath(site, bookID, stage)); err == nil {
+			_, err = os.Stat(l.chaptersPath(site, bookID, stage))
 		}
 	}
-	return false, nil
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (l *Library) LoadBook(site, bookID, stage string) (*model.Book, string, error) {
-	if site == "" || bookID == "" {
-		return nil, "", fmt.Errorf("site and book id are required")
-	}
+	book, stage, _, err := l.loadBook(site, bookID, stage, 1, 0)
+	return book, stage, err
+}
 
+// LoadBookPage reads just the requested page of the latest stage.
+func (l *Library) LoadBookPage(site, bookID string, page, size int) (*model.Book, int, error) {
+	book, _, total, err := l.loadBook(site, bookID, "", page, size)
+	return book, total, err
+}
+
+func (l *Library) loadBook(site, bookID, stage string, page, size int) (*model.Book, string, int, error) {
+	lock := l.bookLock(site, bookID)
+	lock.RLock()
+	defer lock.RUnlock()
+	if !validKey(site) || !validKey(bookID) {
+		return nil, "", 0, os.ErrInvalid
+	}
 	if stage == "" || stage == "latest" {
 		latest, err := l.LatestStage(site, bookID)
 		if err != nil {
-			return nil, "", err
+			return nil, "", 0, err
 		}
 		stage = latest
 	}
-
-	var info bookInfo
-	if err := readJSON(l.infoPath(site, bookID, stage), &info); err != nil {
-		return nil, "", err
+	var book model.Book
+	if err := readJSON(l.infoPath(site, bookID, stage), &book); err != nil {
+		return nil, "", 0, err
 	}
-
-	chapters, err := l.readChaptersSQLite(site, bookID, stage)
+	db, err := l.openChapters(site, bookID, stage)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
-
-	book := &model.Book{
-		Site:         info.Site,
-		ID:           info.ID,
-		Title:        info.Title,
-		Author:       info.Author,
-		Description:  info.Description,
-		SourceURL:    info.SourceURL,
-		CoverURL:     info.CoverURL,
-		Tags:         append([]string(nil), info.Tags...),
-		DownloadedAt: info.DownloadedAt,
-		UpdatedAt:    info.UpdatedAt,
-		Chapters:     chapters,
+	defer db.Close()
+	var total int
+	if err = db.QueryRow("SELECT count(*) FROM chapters").Scan(&total); err != nil {
+		return nil, "", 0, err
 	}
-	return book, stage, nil
+	limit, offset := total, 0
+	if size > 0 && total > 0 {
+		offset = min(max(page, 1)-1, (total-1)/size) * size
+		limit = min(size, total-offset)
+	}
+	// Sort row IDs first. Legacy files have no order-only index, so a
+	// straight ORDER BY ... LIMIT would sort every chapter body as well.
+	query := selectChapter
+	var args []any
+	if limit < total {
+		query += " WHERE id IN (SELECT id FROM chapters ORDER BY order_index,id LIMIT ? OFFSET ?)"
+		args = []any{limit, offset}
+	}
+	rows, err := db.Query(query+" ORDER BY order_index,id", args...)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	defer rows.Close()
+	book.Chapters = make([]model.Chapter, 0, limit)
+	for rows.Next() {
+		ch, err := scanChapter(rows)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		book.Chapters = append(book.Chapters, ch)
+	}
+	return &book, stage, total, rows.Err()
 }
 
-func (l *Library) LoadBookState(site, bookID, stage string) (*BookState, error) {
-	book, usedStage, err := l.LoadBook(site, bookID, stage)
+// LookupChapter prefers the ID, then the URL, then the title. Skip blank
+// matches, including when a source has reused an ID across volumes.
+func (l *Library) LookupChapter(site, bookID string, q model.Chapter) (model.Chapter, error) {
+	lock := l.bookLock(site, bookID)
+	lock.RLock()
+	defer lock.RUnlock()
+	stage, err := l.LatestStage(site, bookID)
 	if err != nil {
-		return nil, err
+		return model.Chapter{}, err
 	}
-	state := &BookState{Book: book, Stage: usedStage, ChapterByID: make(map[string]model.Chapter, len(book.Chapters))}
-	for _, chapter := range book.Chapters {
-		state.ChapterByID[chapter.ID] = chapter
+	db, err := l.openChapters(site, bookID, stage)
+	if err != nil {
+		return model.Chapter{}, err
 	}
-	return state, nil
+	defer db.Close()
+	keys := []struct{ column, value string }{
+		{"chapter_id", q.ID}, {"url", q.URL}, {"title", q.Title},
+	}
+	for _, key := range keys {
+		if key.value == "" {
+			continue
+		}
+		rows, err := db.Query(selectChapter+" WHERE "+key.column+" = ? ORDER BY order_index,id", key.value)
+		if err != nil {
+			return model.Chapter{}, err
+		}
+		for rows.Next() {
+			ch, err := scanChapter(rows)
+			if err != nil || strings.TrimSpace(ch.Content) != "" {
+				rows.Close()
+				return ch, err
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return model.Chapter{}, err
+		}
+	}
+	return model.Chapter{}, sql.ErrNoRows
 }
 
 func (l *Library) LoadPipeline(site, bookID string) (PipelineState, error) {
+	if !validKey(site) || !validKey(bookID) {
+		return PipelineState{}, os.ErrInvalid
+	}
 	var state PipelineState
 	err := readJSON(l.pipelinePath(site, bookID), &state)
 	return state, err
@@ -237,7 +296,7 @@ func (l *Library) LatestStage(site, bookID string) (string, error) {
 		return "", err
 	}
 	if state.LatestStage == "" {
-		return "", fmt.Errorf("no stage recorded for %s/%s", site, bookID)
+		return "", os.ErrNotExist
 	}
 	return state.LatestStage, nil
 }
@@ -257,12 +316,15 @@ func (l *Library) ListSites() ([]string, error) {
 			sites = append(sites, entry.Name())
 		}
 	}
-	sort.Strings(sites)
+
 	return sites, nil
 }
 
 func (l *Library) ListBooks(site string) ([]BookSummary, error) {
-	entries, err := os.ReadDir(filepath.Join(l.baseDir, site))
+	if !validKey(site) {
+		return nil, os.ErrInvalid
+	}
+	entries, err := os.ReadDir(filepath.Join(l.baseDir, sanitize(site)))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -277,7 +339,15 @@ func (l *Library) ListBooks(site string) ([]BookSummary, error) {
 		}
 
 		bookID := entry.Name()
-		book, stage, err := l.LoadBook(site, bookID, "latest")
+		stage, err := l.LatestStage(site, bookID)
+		if err != nil {
+			continue
+		}
+		var book bookInfo
+		if err := readJSON(l.infoPath(site, bookID, stage), &book); err != nil {
+			continue
+		}
+		_, err = os.Stat(l.chaptersPath(site, bookID, stage))
 		if err != nil {
 			continue
 		}
@@ -288,81 +358,87 @@ func (l *Library) ListBooks(site string) ([]BookSummary, error) {
 			Author:       book.Author,
 			Stage:        stage,
 			ModifiedAt:   book.UpdatedAt,
-			ChapterCount: len(book.Chapters),
+			ChapterCount: book.ChapterCount,
 		})
 	}
 
-	sort.Slice(books, func(i, j int) bool {
-		return books[i].BookID < books[j].BookID
-	})
-	return books, nil
+	return books, nil // os.ReadDir already sorts by name.
 }
 
 func (l *Library) RemoveAll(site string) error {
-	target := l.baseDir
-	if site != "" {
-		target = filepath.Join(l.baseDir, site)
-	}
-	if _, err := os.Stat(target); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if site == "" {
+		base := filepath.Clean(l.baseDir)
+		if base == "." || filepath.Base(base) == ".." || filepath.Dir(base) == base {
+			return os.ErrInvalid
 		}
-		return err
+		return os.RemoveAll(l.baseDir)
 	}
-	return os.RemoveAll(target)
+	if !validKey(site) || sanitize(site) != site {
+		return os.ErrInvalid
+	}
+	return os.RemoveAll(filepath.Join(l.baseDir, site))
 }
 
 func (l *Library) RemoveBook(site, bookID, stage string, removeChapters, removeMetadata, removeMedia, removeAll bool) error {
-	bookDir := l.bookDir(site, bookID)
-	if removeAll {
-		if _, err := os.Stat(bookDir); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		return os.RemoveAll(bookDir)
+	if !validKey(site) || !validKey(bookID) || site != sanitize(site) {
+		return os.ErrInvalid
 	}
-
+	lock := l.bookLock(site, bookID)
+	lock.Lock()
+	defer lock.Unlock()
+	root, err := os.OpenRoot(l.baseDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dir := filepath.Join(sanitize(site), sanitize(bookID))
+	if removeAll {
+		return root.RemoveAll(dir)
+	}
 	if stage == "" {
 		stage = "raw"
 	}
-	if !removeChapters && !removeMetadata && !removeMedia {
-		removeChapters = true
-	}
-
-	if removeMetadata {
-		_ = os.Remove(l.infoPath(site, bookID, stage))
-	}
-	if removeChapters {
-		_ = os.Remove(l.chaptersPath(site, bookID, stage))
-	}
 	if removeMedia {
-		_ = os.RemoveAll(filepath.Join(bookDir, "media"))
+		if err := root.RemoveAll(filepath.Join(dir, "media")); err != nil {
+			return err
+		}
 	}
-
+	if !removeMetadata && !removeChapters {
+		return nil
+	}
 	state, err := l.LoadPipeline(site, bookID)
-	if err == nil {
-		state.Stages = removeValue(state.Stages, stage)
-		if state.LatestStage == stage {
-			if len(state.Stages) > 0 {
-				state.LatestStage = state.Stages[len(state.Stages)-1]
-			} else {
-				state.LatestStage = ""
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for path, remove := range map[string]bool{
+		"book_info." + sanitize(stage) + ".json":  removeMetadata,
+		"chapters." + sanitize(stage) + ".sqlite": removeChapters,
+	} {
+		if remove {
+			if err := root.Remove(filepath.Join(dir, path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
 		}
-		if len(state.Stages) == 0 && !hasBookArtifacts(bookDir) {
-			_ = os.Remove(l.pipelinePath(site, bookID))
-		} else {
-			state.UpdatedAt = time.Now().UTC()
-			_ = writeJSON(l.pipelinePath(site, bookID), state)
+	}
+	if len(state.Stages) == 0 {
+		return nil
+	}
+	state.Stages = slices.DeleteFunc(state.Stages, func(s string) bool { return s == stage })
+	if len(state.Stages) == 0 {
+		if err := root.Remove(filepath.Join(dir, "pipeline.json")); err != nil {
+			return err
 		}
+		_ = root.Remove(dir) // Only remove an empty directory.
+		return nil
 	}
-
-	if !hasBookArtifacts(bookDir) {
-		_ = os.RemoveAll(bookDir)
+	if state.LatestStage == stage {
+		state.LatestStage = state.Stages[len(state.Stages)-1]
 	}
-	return nil
+	state.UpdatedAt = time.Now().UTC()
+	return writeJSON(l.pipelinePath(site, bookID), state)
 }
 
 func (l *Library) bookDir(site, bookID string) string {
@@ -382,18 +458,18 @@ func (l *Library) pipelinePath(site, bookID string) string {
 }
 
 func (l *Library) writeChaptersSQLite(site, bookID, stage string, chapters []model.Chapter) error {
-	db, err := openChapterDB(l.chaptersPath(site, bookID, stage))
+	db, err := gorm.Open(sqlite.Open(l.chaptersPath(site, bookID, stage)+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	pool, err := db.DB()
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
 	if err := db.AutoMigrate(&chapterRow{}); err != nil {
 		return err
 	}
-	if err := db.ClearChapters(); err != nil {
-		return err
-	}
-
 	rows := make([]chapterRow, 0, len(chapters))
 	for idx, chapter := range chapters {
 		rows = append(rows, chapterRow{
@@ -406,85 +482,30 @@ func (l *Library) writeChaptersSQLite(site, bookID, stage string, chapters []mod
 			Downloaded: chapter.Downloaded || chapter.Content != "",
 		})
 	}
-	if len(rows) == 0 {
-		return nil
-	}
-	return db.UpsertChapters(rows)
+	// A failed batch must not wipe out the previous download.
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("DELETE FROM chapters").Error; err != nil || len(rows) == 0 {
+			return err
+		}
+		// Keep each batch below SQLite's legacy 999-variable limit.
+		return tx.CreateInBatches(rows, 90).Error
+	})
 }
 
-func (l *Library) readChaptersSQLite(site, bookID, stage string) ([]model.Chapter, error) {
+const selectChapter = "SELECT chapter_id,title,content,url,volume,order_index,downloaded FROM chapters"
+
+func scanChapter(rows *sql.Rows) (model.Chapter, error) {
+	var c model.Chapter
+	err := rows.Scan(&c.ID, &c.Title, &c.Content, &c.URL, &c.Volume, &c.Order, &c.Downloaded)
+	return c, err
+}
+
+func (l *Library) openChapters(site, bookID, stage string) (*sql.DB, error) {
 	path := l.chaptersPath(site, bookID, stage)
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	db, err := openChapterDB(path)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	rows, err := db.ListChapters()
-	if err != nil {
-		return nil, err
-	}
-	chapters := make([]model.Chapter, 0, len(rows))
-	for _, row := range rows {
-		chapters = append(chapters, model.Chapter{
-			ID:         row.ChapterID,
-			Title:      row.Title,
-			Content:    row.Content,
-			URL:        row.URL,
-			Volume:     row.Volume,
-			Order:      row.OrderIndex,
-			Downloaded: row.Downloaded,
-		})
-	}
-	return chapters, nil
-}
-
-type gormChapterDB struct {
-	db    *gorm.DB
-	sqlDB *sql.DB
-}
-
-func openChapterDB(path string) (chapterDB, error) {
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		return nil, err
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		return nil, err
-	}
-	return &gormChapterDB{db: db, sqlDB: sqlDB}, nil
-}
-
-func (g *gormChapterDB) AutoMigrate(dst ...any) error {
-	return g.db.AutoMigrate(dst...)
-}
-
-func (g *gormChapterDB) ClearChapters() error {
-	return g.db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&chapterRow{}).Error
-}
-
-// chapterUpsertBatchSize keeps each INSERT under SQLite's 999 bound-variable
-// limit. chapterRow has 10 columns, so 90 rows uses 900 variables.
-const chapterUpsertBatchSize = 90
-
-func (g *gormChapterDB) UpsertChapters(rows []chapterRow) error {
-	return g.db.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(&rows, chapterUpsertBatchSize).Error
-}
-
-func (g *gormChapterDB) ListChapters() ([]chapterRow, error) {
-	var rows []chapterRow
-	err := g.db.Order("order_index asc").Find(&rows).Error
-	return rows, err
-}
-
-func (g *gormChapterDB) Close() error {
-	if g.sqlDB == nil {
-		return nil
-	}
-	return g.sqlDB.Close()
+	return sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
 }
 
 func chooseOrder(existing, fallback int) int {
@@ -495,14 +516,11 @@ func chooseOrder(existing, fallback int) int {
 }
 
 func writeJSON(path string, value any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o644)
+	return fileutil.Replace(path, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(value)
+	})
 }
 
 func readJSON(path string, value any) error {
@@ -513,38 +531,11 @@ func readJSON(path string, value any) error {
 	return json.Unmarshal(data, value)
 }
 
-func hasBookArtifacts(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	return len(entries) > 0
-}
+var pathReplacer = strings.NewReplacer("\\", "_", "/", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 
-func sanitize(value string) string {
-	replacer := strings.NewReplacer("\\", "_", "/", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
-	value = strings.TrimSpace(replacer.Replace(value))
-	if value == "" {
-		return "unknown"
-	}
-	return value
-}
+func sanitize(value string) string { return strings.TrimSpace(pathReplacer.Replace(value)) }
 
-func appendUnique(items []string, value string) []string {
-	for _, item := range items {
-		if item == value {
-			return items
-		}
-	}
-	return append(items, value)
-}
-
-func removeValue(items []string, target string) []string {
-	filtered := items[:0]
-	for _, item := range items {
-		if item != target {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered
+func validKey(value string) bool {
+	name := sanitize(value)
+	return strings.Trim(name, ". ") != "" && filepath.IsLocal(name)
 }

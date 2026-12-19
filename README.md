@@ -357,6 +357,10 @@ GET  /novel/api/download-file
 GET  /novel/healthz
 ```
 
+`GET /novel/api/download-file` 仅提供当前输出目录内的 TXT、HTML 和 EPUB 普通文件。请求其他路径返回 404。
+
+`POST /novel/api/search` 要求 `page × page_size` 不超过 10,000，`limit` 和 `site_limit` 最多为 10,001，超出时返回 400。额外一条用于判断是否还有下一页。
+
 发现榜单分页参数：`site`、`id`、`page`（默认 1）、`page_size`（默认 30，最大 100）；旧的 `limit` 仍可作为单页条数使用。响应包含 `page`、`page_size`、`total`（源站提供时）与 `has_more`。
 
 书架与历史分页参数：`page`、`page_size`。书架接口另返回 `total`、`book_total`、`pages`；返回顺序为文件夹在前，书籍按最近点击/阅读/加入时间倒序。`POST /api/bookshelf/items/:id/touch` 用于点击书籍时刷新“最近使用”时间，使其置顶。
@@ -711,6 +715,8 @@ GitHub Actions 中的 `android.yml` 和 `ios.yml` 可独立运行，也会在推
 Release 流程调用并上传移动端产物。
 
 ### 测试
+
+见[性能实测、旧书库兼容性与离线验证](docs/performance.md)。
 
 ```bash
 go test ./...

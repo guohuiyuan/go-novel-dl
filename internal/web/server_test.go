@@ -1976,3 +1976,17 @@ func TestRouteListenAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectExcessiveSearchWindow(t *testing.T) {
+	r := newRouter(newTestService())
+	for _, payload := range []string{
+		"{\"keyword\":\"book\",\"page\":2147483647}",
+		"{\"keyword\":\"book\",\"site_limit\":2147483647}",
+	} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("POST", RoutePrefix+"/api/search", strings.NewReader(payload)))
+		if rec.Code != 400 {
+			t.Fatal(rec.Code, rec.Body)
+		}
+	}
+}

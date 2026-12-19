@@ -135,6 +135,7 @@ func TestDownloadFileUsesBasename(t *testing.T) {
 	router := newRouter(service)
 
 	dir := t.TempDir()
+	service.Config.General.OutputDir = dir
 	target := filepath.Join(dir, "safe-download.txt")
 	if err := os.WriteFile(target, []byte("content"), 0o644); err != nil {
 		t.Fatalf("write fixture: %v", err)
@@ -180,4 +181,24 @@ func (s failingWebSite) FetchChapter(context.Context, string, model.Chapter) (mo
 
 func (s failingWebSite) Download(context.Context, model.BookRef) (*model.Book, error) {
 	return nil, errors.New("network unavailable")
+}
+
+func TestDownloadFileConfinedToExports(t *testing.T) {
+	service := newTestService()
+	root := t.TempDir()
+	service.Config.General.OutputDir = filepath.Join(root, "exports")
+	if err := os.Mkdir(service.Config.General.OutputDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	router := newRouter(service)
+	for _, path := range []string{filepath.Join(root, "other.txt"), filepath.Join(root, "exports", "db.sqlite")} {
+		if err := os.WriteFile(path, []byte("private"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, httptest.NewRequest("GET", RoutePrefix+"/api/download-file?path="+url.QueryEscape(path), nil))
+		if resp.Code != 404 || strings.Contains(resp.Body.String(), "private") {
+			t.Fatal(resp.Code, resp.Body)
+		}
+	}
 }

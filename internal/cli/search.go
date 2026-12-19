@@ -50,7 +50,7 @@ func newSearchCmd() *cobra.Command {
 			}
 
 			keyword := args[0]
-			selectedSites := normalizeSites(sites)
+			selectedSites := app.NormalizeSiteKeys(sites)
 			if len(selectedSites) == 0 {
 				selectedSites = interactiveSites(runtime)
 			}

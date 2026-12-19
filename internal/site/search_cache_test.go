@@ -3,6 +3,7 @@ package site
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -60,5 +61,30 @@ func TestCachedSearchResultsFallsBackToStaleIndexOnBuildFailure(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].BookID != "old" {
 		t.Fatalf("unexpected stale fallback items: %+v", items)
+	}
+}
+
+func TestCatalogInvalidatesOnReplaceDeleteAndResultMutation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixture", "search_index.json")
+	build := func(context.Context) ([]model.SearchResult, error) {
+		return []model.SearchResult{{Title: "third"}}, nil
+	}
+	for _, title := range []string{"first", "other", "third"} {
+		if title == "third" {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := writeCachedSearchIndex(path, []model.SearchResult{{Title: title}}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			items, err := cachedSearchResults(context.Background(), dir, "fixture", time.Hour, false, build)
+			got := searchCachedResults(items, title, 1)
+			if err != nil || len(got) != 1 || got[0].Title != title {
+				t.Fatalf("%s got %+v %v", title, got, err)
+			}
+			got[0].Title = "changed"
+		}
 	}
 }

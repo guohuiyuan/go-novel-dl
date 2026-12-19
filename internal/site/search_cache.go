@@ -3,6 +3,7 @@ package site
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/guohuiyuan/go-novel-dl/internal/fileutil"
 	"github.com/guohuiyuan/go-novel-dl/internal/model"
 	"github.com/guohuiyuan/go-novel-dl/internal/textconv"
 )
@@ -22,131 +24,117 @@ type cachedSearchIndex struct {
 	Items       []model.SearchResult `json:"items"`
 }
 
-var searchIndexLocks sync.Map
+// Keep one immutable index per catalog source. The on-disk JSON stays
+// compatible with older clients and can be replaced or removed at any time.
+type indexedResult struct {
+	model.SearchResult
+	title, author, description, latest string
+}
+
+func indexResults(items []model.SearchResult) []indexedResult {
+	out := make([]indexedResult, len(items))
+	for i, item := range items {
+		out[i] = indexedResult{
+			SearchResult: item,
+			title:        normalizeCachedSearchText(item.Title),
+			author:       normalizeCachedSearchText(item.Author),
+			description:  normalizeCachedSearchText(item.Description),
+			latest:       normalizeCachedSearchText(item.LatestChapter),
+		}
+	}
+	return out
+}
+
+type catalogCache struct {
+	mu        sync.Mutex
+	file      os.FileInfo
+	generated time.Time
+	entries   []indexedResult
+}
+
+var searchCatalogs sync.Map
 var cachedSearchVariantReplacer = strings.NewReplacer(
 	"妳", "你",
 	"祢", "你",
 )
 
-func cachedSearchResults(ctx context.Context, cacheDir, siteKey string, ttl time.Duration, disabled bool, build func(context.Context) ([]model.SearchResult, error)) ([]model.SearchResult, error) {
+func cachedSearchResults(ctx context.Context, cacheDir, siteKey string, ttl time.Duration, disabled bool, build func(context.Context) ([]model.SearchResult, error)) ([]indexedResult, error) {
 	if disabled {
-		return build(ctx)
+		items, err := build(ctx)
+		return indexResults(items), err
 	}
 	if ttl <= 0 {
 		ttl = defaultSearchIndexTTL
 	}
-	cachePath := filepath.Join(cacheDir, siteKey, "search_index.json")
-	if items, ok := readCachedSearchIndex(cachePath, ttl); ok {
-		return items, nil
+	path := filepath.Join(cacheDir, siteKey, "search_index.json")
+	raw, _ := searchCatalogs.LoadOrStore(siteKey, &catalogCache{})
+	c := raw.(*catalogCache)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, err := os.Stat(path)
+	if err == nil && c.file != nil && info.Size() == c.file.Size() &&
+		info.ModTime().Equal(c.file.ModTime()) && os.SameFile(c.file, info) &&
+		(c.generated.IsZero() || time.Since(c.generated) <= ttl) {
+		return c.entries, nil
 	}
-	staleItems, hasStale := readCachedSearchIndexAny(cachePath)
-
-	lockAny, _ := searchIndexLocks.LoadOrStore(cachePath, &sync.Mutex{})
-	lock := lockAny.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
-
-	if items, ok := readCachedSearchIndex(cachePath, ttl); ok {
-		return items, nil
-	}
-	if !hasStale {
-		staleItems, hasStale = readCachedSearchIndexAny(cachePath)
-	}
-	if ctx.Err() != nil {
-		if hasStale {
-			return staleItems, nil
+	c.entries, c.file = nil, nil
+	var saved cachedSearchIndex
+	if err == nil {
+		if data, readErr := os.ReadFile(path); readErr != nil || json.Unmarshal(data, &saved) != nil {
+			saved = cachedSearchIndex{}
 		}
-		return nil, ctx.Err()
 	}
-
-	items, err := build(ctx)
-	if err != nil {
-		if hasStale {
-			return staleItems, nil
+	if len(saved.Items) == 0 || (!saved.GeneratedAt.IsZero() && time.Since(saved.GeneratedAt) > ttl) {
+		if err := ctx.Err(); err != nil && len(saved.Items) == 0 {
+			return nil, err
 		}
-		return nil, err
+		if ctx.Err() == nil {
+			items, err := build(ctx)
+			if err == nil && len(items) > 0 {
+				saved = cachedSearchIndex{time.Now().UTC(), items}
+				if err := writeCachedSearchIndex(path, items); err != nil {
+					return indexResults(items), nil
+				}
+				info, _ = os.Stat(path)
+			} else if len(saved.Items) == 0 {
+				return indexResults(items), err
+			}
+		}
 	}
-	if err := writeCachedSearchIndex(cachePath, items); err != nil {
-		return items, nil
+	entries := indexResults(saved.Items)
+	// Avoid retaining very large catalogs on mobile after a search.
+	if info != nil && info.Size() <= 8<<20 {
+		c.entries, c.file, c.generated = entries, info, saved.GeneratedAt
 	}
-	return items, nil
-}
-
-func readCachedSearchIndex(path string, ttl time.Duration) ([]model.SearchResult, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
-	}
-
-	var payload cachedSearchIndex
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, false
-	}
-	if len(payload.Items) == 0 {
-		return nil, false
-	}
-	if !payload.GeneratedAt.IsZero() && time.Since(payload.GeneratedAt) > ttl {
-		return nil, false
-	}
-	return payload.Items, true
-}
-
-func readCachedSearchIndexAny(path string) ([]model.SearchResult, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
-	}
-
-	var payload cachedSearchIndex
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, false
-	}
-	if len(payload.Items) == 0 {
-		return nil, false
-	}
-	return payload.Items, true
+	return entries, nil
 }
 
 func writeCachedSearchIndex(path string, items []model.SearchResult) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-
-	payload := cachedSearchIndex{
-		GeneratedAt: time.Now().UTC(),
-		Items:       items,
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return fileutil.Replace(path, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(cachedSearchIndex{time.Now().UTC(), items})
+	})
 }
 
-func searchCachedResults(items []model.SearchResult, keyword string, limit int) []model.SearchResult {
+func searchCachedResults(items []indexedResult, keyword string, limit int) []model.SearchResult {
 	keywordNorm := normalizeCachedSearchText(keyword)
 	if keywordNorm == "" {
 		return nil
 	}
 
 	type scoredResult struct {
-		item  model.SearchResult
+		item  *model.SearchResult
 		score int
 	}
 
-	scored := make([]scoredResult, 0, len(items))
-	for _, item := range items {
+	var scored []scoredResult
+	for i := range items {
+		item := &items[i]
 		score := cachedSearchScore(item, keywordNorm)
 		if score <= 0 {
 			continue
 		}
 		scored = append(scored, scoredResult{
-			item:  item,
+			item:  &item.SearchResult,
 			score: score,
 		})
 	}
@@ -166,7 +154,7 @@ func searchCachedResults(items []model.SearchResult, keyword string, limit int) 
 	}
 	results := make([]model.SearchResult, len(scored))
 	for idx, item := range scored {
-		results[idx] = item.item
+		results[idx] = *item.item
 	}
 	return results
 }
@@ -191,12 +179,8 @@ func dedupeSearchResults(items []model.SearchResult) []model.SearchResult {
 	return deduped
 }
 
-func cachedSearchScore(item model.SearchResult, keyword string) int {
-	title := normalizeCachedSearchText(item.Title)
-	author := normalizeCachedSearchText(item.Author)
-	description := normalizeCachedSearchText(item.Description)
-	latest := normalizeCachedSearchText(item.LatestChapter)
-
+func cachedSearchScore(item *indexedResult, keyword string) int {
+	title, author, description, latest := item.title, item.author, item.description, item.latest
 	score := 0
 	switch {
 	case title == keyword:

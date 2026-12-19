@@ -22,35 +22,20 @@ func (r *Runner) Run(book *model.Book, processors []config.ProcessorConfig) (*mo
 	current := book.Clone()
 	stage := "raw"
 	for _, processor := range processors {
-		current = applyProcessor(current, processor)
 		stage = processor.Name
-	}
-	current.UpdatedAt = time.Now().UTC()
-	return current, stage
-}
-
-func applyProcessor(book *model.Book, processor config.ProcessorConfig) *model.Book {
-	processed := book.Clone()
-	if processed == nil {
-		return nil
-	}
-
-	switch strings.ToLower(strings.TrimSpace(processor.Name)) {
-	case "", "raw":
-		return processed
-	case "cleaner":
-		for idx, chapter := range processed.Chapters {
+		if !strings.EqualFold(strings.TrimSpace(stage), "cleaner") {
+			continue
+		}
+		for idx, chapter := range current.Chapters {
 			content := strings.ReplaceAll(chapter.Content, "\r\n", "\n")
 			content = strings.ReplaceAll(content, "\r", "\n")
 			if processor.RemoveInvisible {
 				content = strings.ReplaceAll(content, "\u200b", "")
 				content = strings.ReplaceAll(content, "\ufeff", "")
 			}
-			processed.Chapters[idx].Content = strings.TrimSpace(content)
+			current.Chapters[idx].Content = strings.TrimSpace(content)
 		}
-	default:
-		// Unknown processors are kept as no-ops in the initial scaffold.
 	}
-
-	return processed
+	current.UpdatedAt = time.Now().UTC()
+	return current, stage
 }
