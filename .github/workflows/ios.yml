@@ -81,11 +81,3 @@ jobs:
             novel-dl-ios-unsigned.ipa
             novel-dl-ios-unsigned.ipa.sha256
           retention-days: 30
-
-      - name: Attach unsigned IPA to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            novel-dl-ios-unsigned.ipa
-            novel-dl-ios-unsigned.ipa.sha256
