@@ -325,6 +325,18 @@ go run ./cmd/novel-dl config site-set esjzone ^
 - **设置中心**：右侧垂直侧边栏入口，「阅读历史」与「设置」并列；顶部 Tab 精简为「搜索 / 书架 / 下载任务」
 - **临时提示**：站点状态用顶部 toast 展示，不阻塞搜索、详情和阅读
 
+### 把电脑缓存的书传到手机
+
+1. 电脑端打开「书架 → 收藏」，在书卡上点「导出缓存」。也可以从书籍详情或下载任务的「重新导出」菜单进入。打包只读取本地缓存，不会去源站补下载。
+2. 在提示中点「下载缓存包」，或到配置的导出目录（默认 `data/downloads`）找到 `.novel.gz` 文件。将文件原样传到手机，无需解压。
+3. 手机端打开「书架 → 收藏 → 导入缓存」，在系统文件选择器中选中该文件。导入后点「立即阅读」即可离线阅读已有正文。两端都需要使用支持缓存包的版本。
+
+一个包对应一本书，包含书籍信息、目录和已缓存的正文。未缓存的章节仍保留目录项，远程图片可能需要联网。缓存包不包含账号配置、Cookie、书架分组或阅读进度。请只导入可信文件。
+
+新书加入书架根目录。已有同站点、同编号的书会保留本机分组和阅读进度。如果本机已有缓存，确认覆盖后会整本替换正文和目录，未包含在包中的本地章节也会被替换。取消则保留原缓存。
+
+单包最大 64 MiB，解压后最大 128 MiB，最多 50,000 章，书籍信息和单章的 JSON 记录分别限制为 256 KiB 和 8 MiB。
+
 ### 路由前缀
 
 ```text
@@ -350,6 +362,8 @@ GET  /novel/api/bookshelf/items
 GET  /novel/api/bookshelf/history
 POST /novel/api/bookshelf/items/:id/touch
 GET  /novel/api/books/detail
+POST /novel/api/books/cache/export
+POST /novel/api/books/cache/import
 GET  /novel/api/chapter-content
 POST /novel/api/download-tasks
 GET  /novel/api/download-tasks/:id

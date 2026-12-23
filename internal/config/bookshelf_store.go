@@ -82,15 +82,17 @@ type BookshelfItem struct {
 // required. Site/BookID together identify the book in the source registry; if
 // either is empty the row is treated as a manual entry.
 type BookshelfBookInput struct {
-	ParentID      *uint
-	Site          string
-	BookID        string
-	Title         string
-	Author        string
-	CoverURL      string
-	Description   string
-	LatestChapter string
-	SourceURL     string
+	ParentID       *uint
+	Site           string
+	BookID         string
+	Title          string
+	Author         string
+	CoverURL       string
+	Description    string
+	LatestChapter  string
+	SourceURL      string
+	TotalChapters  int
+	CachedChapters int
 }
 
 // BookshelfMutation describes a partial update against an existing row. Nil
@@ -114,22 +116,12 @@ type BookshelfMutation struct {
 	LastReadAt           *time.Time
 }
 
-func ensureBookshelfTable(db *gorm.DB) error {
-	if db == nil {
-		return fmt.Errorf("bookshelf db is unavailable")
-	}
-	return db.AutoMigrate(&bookshelfItem{})
-}
-
 func bookshelfDB() (*gorm.DB, error) {
 	if err := ensureSiteCatalogDB(); err != nil {
 		return nil, err
 	}
 	if siteCatalogDB == nil {
 		return nil, fmt.Errorf("bookshelf db unavailable")
-	}
-	if err := ensureBookshelfTable(siteCatalogDB); err != nil {
-		return nil, err
 	}
 	return siteCatalogDB, nil
 }
@@ -435,6 +427,10 @@ func AddBookshelfBook(input BookshelfBookInput) (BookshelfItem, error) {
 		if value := strings.TrimSpace(input.SourceURL); value != "" && existing.SourceURL == "" {
 			existing.SourceURL = value
 		}
+		if input.TotalChapters > 0 {
+			existing.TotalChapters = input.TotalChapters
+			existing.CachedChapters = input.CachedChapters
+		}
 		if err := db.Save(&existing).Error; err != nil {
 			return BookshelfItem{}, err
 		}
@@ -446,17 +442,19 @@ func AddBookshelfBook(input BookshelfBookInput) (BookshelfItem, error) {
 
 	now := time.Now().UTC()
 	entry := bookshelfItem{
-		Kind:          BookshelfItemKindBook,
-		ParentID:      input.ParentID,
-		Site:          site,
-		BookID:        bookID,
-		Title:         strings.TrimSpace(input.Title),
-		Author:        strings.TrimSpace(input.Author),
-		CoverURL:      strings.TrimSpace(input.CoverURL),
-		Description:   strings.TrimSpace(input.Description),
-		LatestChapter: strings.TrimSpace(input.LatestChapter),
-		SourceURL:     strings.TrimSpace(input.SourceURL),
-		LastUsedAt:    &now,
+		Kind:           BookshelfItemKindBook,
+		ParentID:       input.ParentID,
+		Site:           site,
+		BookID:         bookID,
+		Title:          strings.TrimSpace(input.Title),
+		Author:         strings.TrimSpace(input.Author),
+		CoverURL:       strings.TrimSpace(input.CoverURL),
+		Description:    strings.TrimSpace(input.Description),
+		LatestChapter:  strings.TrimSpace(input.LatestChapter),
+		SourceURL:      strings.TrimSpace(input.SourceURL),
+		TotalChapters:  input.TotalChapters,
+		CachedChapters: input.CachedChapters,
+		LastUsedAt:     &now,
 	}
 	if entry.Title == "" {
 		entry.Title = bookID

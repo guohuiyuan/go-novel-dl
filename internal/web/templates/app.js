@@ -649,6 +649,8 @@ const bookshelfNode = document.getElementById("bookshelf");
 const bookshelfBreadcrumbNode = document.getElementById("bookshelfBreadcrumb");
 const bookshelfStatusNode = document.getElementById("bookshelfStatus");
 const bookshelfNewFolderButton = document.getElementById("bookshelfNewFolder");
+const bookshelfImportCache = document.getElementById("bookshelfImportCache");
+const bookshelfCacheFile = document.getElementById("bookshelfCacheFile");
 const bookshelfPaginationNode = document.getElementById("bookshelfPagination");
 const bookshelfPrevPageButton = document.getElementById("bookshelfPrevPage");
 const bookshelfNextPageButton = document.getElementById("bookshelfNextPage");
@@ -828,6 +830,14 @@ function bootstrap() {
   if (tasksNextPageButton) tasksNextPageButton.addEventListener("click", goTasksNext);
 
   if (bookshelfNewFolderButton) bookshelfNewFolderButton.addEventListener("click", () => void createBookshelfFolderPrompt());
+  if (bookshelfImportCache && bookshelfCacheFile) {
+    bookshelfImportCache.addEventListener("click", () => bookshelfCacheFile.click());
+    bookshelfCacheFile.addEventListener("change", () => {
+      const file = bookshelfCacheFile.files[0];
+      bookshelfCacheFile.value = "";
+      if (file) void importBookCache(file);
+    });
+  }
   if (bookshelfBreadcrumbNode) {
     bookshelfBreadcrumbNode.addEventListener("click", (event) => {
       const target = event.target.closest("[data-parent-id]");
@@ -3070,6 +3080,8 @@ function renderDetail(result, variant, detail, loading, errorMessage) {
     cover_url: taskCoverURL,
   }, exportButton, { target: "export" }));
   actions.appendChild(exportButton);
+
+  actions.appendChild(createCacheExportButton(activeVariant));
 
   const addShelfButton = document.createElement("button");
   addShelfButton.type = "button";
@@ -6014,6 +6026,9 @@ function openExportFormatPicker(task, anchor) {
   });
   actions.appendChild(confirm);
   node.appendChild(actions);
+  const cacheExport = createCacheExportButton(task);
+  cacheExport.addEventListener("click", closeExportFormatPicker);
+  node.appendChild(cacheExport);
 
   document.body.appendChild(node);
 
@@ -6832,6 +6847,80 @@ function renderBookshelfFolderCard(item) {
   return card;
 }
 
+function createCacheExportButton(item) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "tool-button is-ghost";
+  button.textContent = "导出缓存";
+  button.title = "将本地章节打包，供其他设备导入";
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.textContent = "打包中…";
+    try {
+      const response = await fetch(`${root}/api/books/cache/export`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ site: item.site, book_id: item.book_id }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "请先缓存这本书");
+      showToast("缓存包已保存", `已打包 ${data.cached_chapters}/${data.total_chapters} 章。文件位置：${data.path}`, "success", {
+        actionLabel: "下载缓存包",
+        actionURL: `${root}/api/download-file?path=${encodeURIComponent(data.path)}`,
+        duration: 0,
+      });
+    } catch (error) {
+      showToast("导出缓存失败", error.message, "error");
+    } finally {
+      button.disabled = false;
+      button.textContent = "导出缓存";
+    }
+  });
+  return button;
+}
+
+async function importBookCache(file) {
+  bookshelfImportCache.disabled = true;
+  bookshelfImportCache.textContent = "导入中…";
+  try {
+    if (file.size > 64 * 1024 * 1024) throw new Error("缓存包不能超过 64 MiB");
+    const upload = async (query = "") => {
+      const response = await fetch(`${root}/api/books/cache/import${query}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file,
+      });
+      const data = await response.json();
+      if (response.status === 409 && !query) {
+        const message = `本机已有《${data.title || data.book_id}》的缓存。缓存包含 ${data.cached_chapters}/${data.total_chapters} 章正文，覆盖后原有正文将被替换。确定覆盖吗？`;
+        if (!window.confirm(message)) return null;
+        return upload("?" + new URLSearchParams({ replace_site: data.site, replace_id: data.book_id }));
+      }
+      if (!response.ok) throw new Error(data.error || "无法导入该缓存包");
+      return data.item;
+    };
+    const item = await upload();
+    if (!item) return;
+    appState.detailCache.clear();
+    appState.readerCatalogCache.clear();
+    const prefix = `${item.site}::${item.book_id}::`;
+    for (const key of readerState.contentCache.keys()) {
+      if (key.startsWith(prefix)) readerState.contentCache.delete(key);
+    }
+    flushReaderContentCache();
+    await loadBookshelf(item.parent_id || null, 1);
+    showToast("已导入书架", `《${item.title}》已缓存 ${item.cached_chapters}/${item.total_chapters} 章`, "success", {
+      actionLabel: "立即阅读",
+      onAction: () => void openBookshelfReader(item, null),
+    });
+  } catch (error) {
+    showToast("导入缓存失败", error.message, "error");
+  } finally {
+    bookshelfImportCache.disabled = false;
+    bookshelfImportCache.textContent = "导入缓存";
+  }
+}
+
 function renderBookshelfBookCard(item) {
   const card = document.createElement("article");
   card.className = "result-card bookshelf-card is-book";
@@ -6904,6 +6993,7 @@ function renderBookshelfBookCard(item) {
     cover_url: item.cover_url || "",
   }, exportButton, { target: "export" }));
   actions.appendChild(exportButton);
+  actions.appendChild(createCacheExportButton(item));
 
   const deleteButton = document.createElement("button");
   deleteButton.type = "button";

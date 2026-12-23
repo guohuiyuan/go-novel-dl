@@ -5,6 +5,28 @@ import (
 	"time"
 )
 
+func TestFirstBookshelfRequestsCanRunTogether(t *testing.T) {
+	resetSiteCatalogForTest(t)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		<-start
+		_, _, err := ListBookshelfHistoryPage(0, 1)
+		results <- err
+	}()
+	go func() {
+		<-start
+		_, _, err := ListBookshelfItemsPage(nil, 0, 50)
+		results <- err
+	}()
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestBookshelfFolderAndBookCRUD(t *testing.T) {
 	resetSiteCatalogForTest(t)
 

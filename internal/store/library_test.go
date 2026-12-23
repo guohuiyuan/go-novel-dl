@@ -152,6 +152,23 @@ func TestRejectInvalidLibraryKeys(t *testing.T) {
 	}
 }
 
+func TestImportBookPreservesCompoundID(t *testing.T) {
+	lib := NewLibrary(t.TempDir())
+	book := &model.Book{Site: "buguxs", ID: "12/34", Chapters: []model.Chapter{{ID: "1", Content: "正文"}}}
+	if err := lib.ImportBook(book, false); err != nil {
+		t.Fatal(err)
+	}
+	alias := *book
+	alias.ID = "12_34"
+	if err := lib.ImportBook(&alias, true); err != os.ErrInvalid {
+		t.Fatalf("unexpected collision result: %v", err)
+	}
+	got, _, err := lib.LoadBook(book.Site, book.ID, "")
+	if err != nil || got.ID != book.ID {
+		t.Fatalf("compound id lost: %+v %v", got, err)
+	}
+}
+
 func TestConcurrentStageWriters(t *testing.T) {
 	dir := t.TempDir()
 	var wg sync.WaitGroup

@@ -220,6 +220,12 @@ func ensureSiteCatalogDB() error {
 			siteCatalogErr = err
 			return
 		}
+		// History and shelf requests can arrive together on a new device.
+		// Migrate once before either request can use the database.
+		if err := db.AutoMigrate(&bookshelfItem{}); err != nil {
+			siteCatalogErr = err
+			return
+		}
 		siteCatalogDB = db
 		if err := seedSiteCatalog(db); err != nil {
 			siteCatalogErr = err

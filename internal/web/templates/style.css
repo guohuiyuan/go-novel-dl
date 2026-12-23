@@ -3483,6 +3483,7 @@ html[data-app-theme="night"] .source-option-shell:nth-child(4n+4) .source-option
 
 .bookshelf-actions-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .bookshelf-actions-row .tool-button { flex: 1 1 auto; min-width: 0; justify-content: center; padding: 0 10px; font-size: 12px; min-height: 32px; }
+.bookshelf-card.is-book .bookshelf-actions-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); }
 
 .bookshelf-title-button {
   display: inline;

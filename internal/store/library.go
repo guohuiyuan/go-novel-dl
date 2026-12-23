@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -92,6 +93,40 @@ func (l *Library) BaseDir() string {
 	return l.baseDir
 }
 
+// ImportBook checks for a previous download under the same lock as the write.
+// A cache package never controls the stage name or supplies database files.
+func (l *Library) ImportBook(book *model.Book, replace bool) error {
+	if book == nil || !validKey(book.Site) || book.Site != sanitize(book.Site) || !validKey(book.ID) ||
+		!fs.ValidPath(book.ID) || len(book.ID) > 255 || strings.ContainsAny(book.ID, "\x00\r\n") {
+		return os.ErrInvalid
+	}
+	// Some sites use category/id. bookDir flattens it into category_id.
+	for part := range strings.SplitSeq(book.ID, "/") {
+		if part != sanitize(part) || strings.HasSuffix(part, ".") {
+			return os.ErrInvalid
+		}
+	}
+	lock := l.bookLock(book.Site, book.ID)
+	lock.Lock()
+	defer lock.Unlock()
+	stage, err := l.LatestStage(book.Site, book.ID)
+	if err == nil {
+		var existing bookInfo
+		if err := readJSON(l.infoPath(book.Site, book.ID, stage), &existing); err != nil {
+			return err
+		}
+		if existing.Site != book.Site || existing.ID != book.ID {
+			return os.ErrInvalid
+		}
+		if !replace {
+			return os.ErrExist
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return l.saveBookStageLocked(book.Site, "raw", book)
+}
+
 func (l *Library) SaveBookStage(site, stage string, book *model.Book) error {
 	if book == nil {
 		return fmt.Errorf("book is nil")
@@ -109,6 +144,10 @@ func (l *Library) SaveBookStage(site, stage string, book *model.Book) error {
 	lock := l.bookLock(site, book.ID)
 	lock.Lock()
 	defer lock.Unlock()
+	return l.saveBookStageLocked(site, stage, book)
+}
+
+func (l *Library) saveBookStageLocked(site, stage string, book *model.Book) error {
 	bookDir := l.bookDir(site, book.ID)
 	if err := os.MkdirAll(bookDir, 0o755); err != nil {
 		return err

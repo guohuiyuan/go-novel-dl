@@ -572,6 +572,8 @@ func newRouter(initial *Service) *gin.Engine {
 
 		c.JSON(http.StatusOK, paginateBookDetail(book, page, size))
 	})
+	group.POST("/api/books/cache/export", func(c *gin.Context) { live.current.Load().exportBookCache(c) })
+	group.POST("/api/books/cache/import", func(c *gin.Context) { live.current.Load().importBookCache(c) })
 	group.GET("/api/books/cached", func(c *gin.Context) {
 		service := live.current.Load()
 		siteKey := strings.TrimSpace(c.Query("site"))
@@ -745,7 +747,7 @@ func newRouter(initial *Service) *gin.Engine {
 		rel, errRel := filepath.Rel(root, path)
 		ext := strings.ToLower(filepath.Ext(path))
 		if err != nil || errPath != nil || errRel != nil || !filepath.IsLocal(rel) ||
-			(ext != ".epub" && ext != ".txt" && ext != ".html") {
+			(ext != ".epub" && ext != ".txt" && ext != ".html" && !strings.HasSuffix(rel, cacheSuffix)) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "file not found"})
 			return
 		}
