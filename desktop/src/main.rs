@@ -9,8 +9,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tao::event_loop::{ControlFlow, EventLoop};
-use tao::window::WindowBuilder;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::{Theme, WindowBuilder};
 use wry::{WebContext, WebViewBuilder};
 
 #[cfg(target_os = "windows")]
@@ -41,13 +42,33 @@ mod system_config {
 }
 
 #[cfg(target_os = "windows")]
-static NOVEL_DL_BINARY: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../novel-dl.exe"));
+static NOVEL_DL_BINARY: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../novel-dl.exe"));
 #[cfg(not(target_os = "windows"))]
 static NOVEL_DL_BINARY: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../novel-dl"));
 
 enum StartupContent {
     ServerUrl(String),
     ErrorHtml(String),
+}
+
+// The Web UI calls this hook after restoring or changing the reader theme.
+const THEME_BRIDGE: &str = r#"
+    window.__novelDlSetSystemBars = () => {
+        const night = document.documentElement.dataset.appTheme === "night";
+        window.ipc.postMessage(night ? "theme:dark" : "theme:light");
+    };
+"#;
+
+fn requested_theme(request: &wry::http::Request<String>, server_url: &str) -> Option<Theme> {
+    if !request.uri().to_string().starts_with(server_url) {
+        return None;
+    }
+    match request.body().as_str() {
+        "theme:dark" => Some(Theme::Dark),
+        "theme:light" => Some(Theme::Light),
+        _ => None,
+    }
 }
 
 fn main() -> wry::Result<()> {
@@ -87,7 +108,8 @@ fn main() -> wry::Result<()> {
         )),
     };
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<Theme>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title(window_config::TITLE)
         .with_inner_size(tao::dpi::LogicalSize::new(
@@ -97,9 +119,26 @@ fn main() -> wry::Result<()> {
         .build(&event_loop)
         .unwrap();
 
-    let mut web_context = WebContext::new(Some(webview_data_dir.clone()));
-    let builder = WebViewBuilder::new(&window)
+    // The raw X11 path wraps Tao's handle in a second GTK window, which can
+    // stay blank. Let Tao's existing container lay out and paint WebKit.
+    #[cfg(target_os = "linux")]
+    let builder = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        WebViewBuilder::new_gtk(window.default_vbox().expect("missing Tao window container"))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let builder = WebViewBuilder::new(&window);
+
+    let mut web_context = WebContext::new(Some(webview_data_dir));
+    let builder = builder
         .with_web_context(&mut web_context)
+        .with_initialization_script(THEME_BRIDGE)
+        .with_ipc_handler(move |request| {
+            if let Some(theme) = requested_theme(&request, &server_url) {
+                let _ = proxy.send_event(theme);
+            }
+        })
         .with_new_window_req_handler(move |url| {
             let _ = open::that(&url);
             false
@@ -127,8 +166,10 @@ fn main() -> wry::Result<()> {
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
-        if let tao::event::Event::WindowEvent {
-            event: tao::event::WindowEvent::CloseRequested,
+        if let Event::UserEvent(theme) = event {
+            window.set_theme(Some(theme));
+        } else if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
             ..
         } = event
         {
@@ -464,4 +505,29 @@ fn prepare_app_data_dir() -> io::Result<PathBuf> {
 #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"))))]
 fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_app_pages_can_request_known_window_themes() {
+        let app = "http://localhost:37888/novel/";
+        let theme = |url: &str, body: &str| {
+            let request = wry::http::Request::builder()
+                .uri(url)
+                .body(body.to_owned())
+                .unwrap();
+            requested_theme(&request, app)
+        };
+        assert_eq!(theme(app, "theme:dark"), Some(Theme::Dark));
+        assert_eq!(
+            theme("http://localhost:37888/novel/?view=reader", "theme:light"),
+            Some(Theme::Light)
+        );
+        assert_eq!(theme(app, "theme:unknown"), None);
+        assert_eq!(theme("http://localhost:37888/other/", "theme:dark"), None);
+        assert_eq!(theme("https://example.org/novel/", "theme:dark"), None);
+    }
 }
