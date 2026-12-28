@@ -61,7 +61,9 @@ func TestIxdzs8CookieHeader(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := ixdzs8CookieHeader(tt.configured); got != tt.want {
+			s := NewIxdzs8Site(config.DefaultConfig().ResolveSiteConfig("ixdzs8"))
+			s.cfg.Cookie = tt.configured
+			if got := s.cookieHeader(); got != tt.want {
 				t.Fatalf("unexpected cookie header: got %q, want %q", got, tt.want)
 			}
 		})
