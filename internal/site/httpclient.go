@@ -5,11 +5,16 @@ import (
 	"crypto/tls"
 	"errors"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2"
 )
 
 const defaultSiteRetryAttempts = 4
@@ -21,9 +26,38 @@ type siteHTTPClientOptions struct {
 }
 
 func newSiteHTTPClient(timeout time.Duration, opts siteHTTPClientOptions) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Shared utls dialer: Chrome-like TLS fingerprint via HelloChrome_Auto.
+	// Some site WAFs (Tengine / JA3-style) reject Go's default client hello
+	// even when the User-Agent looks like Chrome.
+	utlsDial := func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+		dialer := &net.Dialer{Timeout: timeout}
+		raw, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			host = addr
+		}
+		nextProtos := []string{"h2", "http/1.1"}
+		if opts.DisableHTTP2 {
+			nextProtos = []string{"http/1.1"}
+		}
+		uc := utls.UClient(raw, &utls.Config{
+			ServerName: host,
+			NextProtos: nextProtos,
+		}, utls.HelloChrome_Auto)
+		if err := uc.Handshake(); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		return uc, nil
+	}
+
+	// Resolve proxying (env vars unless Direct).
+	proxyFunc := http.ProxyFromEnvironment
 	if opts.Direct {
-		transport.Proxy = nil
+		proxyFunc = nil
 	} else {
 		proxyURL := os.Getenv("HTTP_PROXY")
 		if proxyURL == "" {
@@ -37,27 +71,102 @@ func newSiteHTTPClient(timeout time.Duration, opts siteHTTPClientOptions) *http.
 		}
 		if proxyURL != "" {
 			if pu, err := url.Parse(proxyURL); err == nil {
-				transport.Proxy = http.ProxyURL(pu)
+				proxyFunc = http.ProxyURL(pu)
 			}
 		}
 	}
-	if opts.DisableHTTP2 {
-		transport.ForceAttemptHTTP2 = false
-		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-		tlsCfg := transport.TLSClientConfig
-		if tlsCfg == nil {
-			tlsCfg = &tls.Config{}
-		} else {
-			tlsCfg = tlsCfg.Clone()
-		}
-		tlsCfg.NextProtos = []string{"http/1.1"}
-		transport.TLSClientConfig = tlsCfg
+
+	// HTTP/1.1 (+ plaintext) channel. net/http's DialTLSContext takes three
+	// args; wrap the four-arg utls dialer (which also serves http2.Transport).
+	h1 := http.DefaultTransport.(*http.Transport).Clone()
+	h1.Proxy = proxyFunc
+	h1.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return utlsDial(ctx, network, addr, nil)
 	}
+
+	// HTTP/2 channel.
+	h2 := &http2.Transport{
+		DialTLSContext: utlsDial,
+	}
+
 	return &http.Client{
-		Timeout:   timeout,
-		Jar:       opts.Jar,
-		Transport: transport,
+		Timeout: timeout,
+		Jar:     opts.Jar,
+		Transport: &siteTransport{
+			h1:           h1,
+			h2:           h2,
+			disableHTTP2: opts.DisableHTTP2,
+			h2Hosts:      make(map[string]bool),
+		},
 	}
+}
+
+// siteTransport routes each HTTPS request to the HTTP/2 or HTTP/1.1 channel
+// based on the protocol the server negotiates via ALPN (detected once per
+// host). Both channels share the utls Chrome-fingerprint dialer, so the TLS
+// fingerprint stays browser-like regardless of the negotiated HTTP version.
+type siteTransport struct {
+	h1           *http.Transport
+	h2           *http2.Transport
+	disableHTTP2 bool
+
+	mu      sync.Mutex
+	h2Hosts map[string]bool
+}
+
+func (t *siteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	scheme := req.URL.Scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	addr := req.URL.Host
+	if !strings.Contains(addr, ":") {
+		if scheme == "http" {
+			addr += ":80"
+		} else {
+			addr += ":443"
+		}
+	}
+
+	// Plaintext HTTP or HTTP/2 disabled: HTTP/1.1 channel.
+	if scheme != "https" || t.disableHTTP2 {
+		return t.h1.RoundTrip(req)
+	}
+
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+
+	// Detect the server's preferred protocol once per host.
+	t.mu.Lock()
+	useH2, known := t.h2Hosts[host]
+	t.mu.Unlock()
+	if !known {
+		dialer := &net.Dialer{}
+		raw, err := dialer.DialContext(req.Context(), "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		uc := utls.UClient(raw, &utls.Config{
+			ServerName: host,
+			NextProtos: []string{"h2", "http/1.1"},
+		}, utls.HelloChrome_Auto)
+		if err := uc.Handshake(); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		useH2 = uc.ConnectionState().NegotiatedProtocol == "h2"
+		uc.Close()
+		t.mu.Lock()
+		t.h2Hosts[host] = useH2
+		t.mu.Unlock()
+	}
+
+	if useH2 {
+		return t.h2.RoundTrip(req)
+	}
+	return t.h1.RoundTrip(req)
 }
 
 func shouldRetrySiteRequest(err error) bool {

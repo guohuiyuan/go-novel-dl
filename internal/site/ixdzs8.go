@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,17 +24,20 @@ var (
 	ixdzsBookRe      = regexp.MustCompile(`^/read/(\d+)/?$`)
 	ixdzsChapterRe   = regexp.MustCompile(`^/read/(\d+)/(p\d+)\.html$`)
 	ixdzsTokenRegexp = regexp.MustCompile(`(?i)(?:let|var|const)\s+token\s*=\s*["']([^"']+)["']`)
+	ixdzsShellIPRe   = regexp.MustCompile(`__cn_v=([\d.]+)`)
+	ixdzsShellNumRe  = regexp.MustCompile(`\((\d+)\)\.toString\(36\)\+\((\d+)\)\.toString\(36\)`)
 )
 
 const ixdzs8VisitorCookie = "__cn_v=ix26_k7m9p3w8"
 
 type Ixdzs8Site struct {
-	cfg        config.ResolvedSiteConfig
-	html       HTMLSite
-	client     *http.Client
-	baseURL    string
-	catalogURL string
-	searchURL  string
+	cfg           config.ResolvedSiteConfig
+	html          HTMLSite
+	client        *http.Client
+	baseURL       string
+	catalogURL    string
+	searchURL     string
+	visitorCookie string
 }
 
 func NewIxdzs8Site(cfg config.ResolvedSiteConfig) *Ixdzs8Site {
@@ -369,6 +373,16 @@ func (s *Ixdzs8Site) fetchVerifiedHTML(ctx context.Context, rawURL string) (stri
 		if err != nil {
 			return "", err
 		}
+		// The site serves a JS shell that sets the __cn_v visitor cookie
+		// client-side, then reloads. Replicate the cookie and re-fetch so we
+		// get full content and subsequent POSTs pass the WAF.
+		if cookie := ixdzs8VisitorCookieFromShell(markup); cookie != "" {
+			s.visitorCookie = cookie
+			markup, err = s.html.GetWithHeaders(ctx, rawURL, s.requestHeaders())
+			if err != nil {
+				return "", err
+			}
+		}
 		if !isIxdzsChallengeMarkup(markup) {
 			return markup, nil
 		}
@@ -478,7 +492,11 @@ func (s *Ixdzs8Site) postCatalogOnce(ctx context.Context, bookID string) (string
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	req.Header.Set("Origin", strings.TrimRight(s.baseURL, "/"))
 	req.Header.Set("Referer", s.bookInfoURL(bookID))
-	req.Header.Set("Cookie", ixdzs8CookieHeader(s.cfg.Cookie))
+	// Carry the __cn_v visitor cookie (computed from the JS shell) so the WAF
+	// accepts the catalog POST; combine with any user-configured cookie.
+	if cookie := s.cookieHeader(); cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("Sec-Fetch-Mode", "cors")
@@ -505,23 +523,58 @@ func (s *Ixdzs8Site) postCatalogOnce(ctx context.Context, bookID string) (string
 }
 
 func (s *Ixdzs8Site) requestHeaders() map[string]string {
-	return map[string]string{
-		"Cookie": ixdzs8CookieHeader(s.cfg.Cookie),
+	headers := map[string]string{}
+	if cookie := s.cookieHeader(); cookie != "" {
+		headers["Cookie"] = cookie
 	}
+	return headers
 }
 
-func ixdzs8CookieHeader(configured string) string {
-	configured = strings.TrimSpace(configured)
+func (s *Ixdzs8Site) cookieHeader() string {
+	configured := strings.TrimSpace(s.cfg.Cookie)
 	if len(configured) >= len("Cookie:") && strings.EqualFold(configured[:len("Cookie:")], "Cookie:") {
 		configured = strings.TrimSpace(configured[len("Cookie:"):])
+	}
+	visitor := s.visitorCookie
+	if visitor == "" {
+		visitor = ixdzs8VisitorCookie
 	}
 	if ixdzs8CookieHasName(configured, "__cn_v") {
 		return configured
 	}
 	if configured == "" {
-		return ixdzs8VisitorCookie
+		return visitor
 	}
-	return configured + "; " + ixdzs8VisitorCookie
+	return configured + "; " + visitor
+}
+
+// ixdzs8VisitorCookieFromShell replicates the cookie the site's JS shell sets
+// client-side: __cn_v=<clientIP>_<base36(n1)><base36(n2)>.
+func ixdzs8VisitorCookieFromShell(markup string) string {
+	ipMatch := ixdzsShellIPRe.FindStringSubmatch(markup)
+	numMatch := ixdzsShellNumRe.FindStringSubmatch(markup)
+	if ipMatch == nil || numMatch == nil {
+		return ""
+	}
+	n1, err1 := strconv.Atoi(numMatch[1])
+	n2, err2 := strconv.Atoi(numMatch[2])
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	return "__cn_v=" + ipMatch[1] + "_" + ixdzs8Base36(n1) + ixdzs8Base36(n2)
+}
+
+func ixdzs8Base36(n int) string {
+	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{digits[n%36]}, b...)
+		n /= 36
+	}
+	return string(b)
 }
 
 func ixdzs8CookieHasName(raw, name string) bool {
